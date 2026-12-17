@@ -1,6 +1,7 @@
 /* =====================================================================
-   app.js – Martin: domácí cvičení (vlastní váha), progrese podle zpětné vazby,
-   hubnutí, připomínky pitného režimu, volitelný AI trenér (Claude Sonnet 5.5,
+   app.js – Martin: denní plank 1–2 minuty ve střídajících se variantách
+   (přední strana, boky, zadní řetězec, antirotace, třísla, dynamika), progrese podle
+   zpětné vazby, hubnutí, připomínky pitného režimu, volitelný AI trenér (Claude Sonnet 5.5,
    záloha OpenAI GPT-6 Luna). Data jen v tomto zařízení (localStorage).
    API klíče zvlášť, nejdou do zálohy.
    ===================================================================== */
@@ -13,14 +14,15 @@ const EX = window.CVIKY.by, DNY = window.CVIKY.dny;
 
 /* ------------------------------ stav ------------------------------ */
 const DEF = () => ({
-  v: 1,
-  level: 0,                 // úroveň L (desetinné číslo; zpětná vazba ji posouvá)
-  exOff: {},                // osobní posun úrovně pro cvik / rodinu (tlačítka Lehčí/Těžší)
-  dayIdx: 0,                // který typ dne je na řadě (A/B/C)
-  sessions: [],             // {date, day, min, fb, l0, l1, items:[id], done, total}
+  v: 2,
+  level: 0,                 // úroveň L (desetinné číslo; zpětná vazba ji posouvá) – určuje délku planku a odemčené varianty
+  skip: {},                 // varianty, které nechci zařazovat {id: 1}
+  dayIdx: 0,                // které zaměření je na řadě
+  challenge: null,          // 30denní výzva {start: 'RRRR-MM-DD'}
+  sessions: [],             // {date, day, sec, held, min, fb, l0, l1, items:[id], done, total}; old = záznam z původního tréninku
   weights: [],              // {d, kg}
   goal: { start: null, startDate: null, target: null, targetDate: null, perDay: 0.1, height: null },
-  settings: { maxMin: 30, shoulder: 'mirne', sound: true, voice: true, drinkNag: true, remindTimes: ['09:00', '13:00', '17:00'], trainTime: '18:30' },
+  settings: { maxSec: 120, prep: 5, breath: 'vis', shoulder: 'mirne', sound: true, voice: true, drinkNag: true, remindTimes: ['09:00', '13:00', '17:00'], trainTime: '18:30' },
   ai: { month: '', calls: 0, tokIn: 0, tokOut: 0, model: null, last: '', lastDate: '' },
   lastDecayFor: null
 });
@@ -30,7 +32,18 @@ function load() {
     const raw = localStorage.getItem(STORE_KEY);
     if (raw) {
       const s = JSON.parse(raw), d = DEF();
-      return Object.assign(d, s, { goal: Object.assign(d.goal, s.goal), settings: Object.assign(d.settings, s.settings), ai: Object.assign(d.ai, s.ai) });
+      const o = Object.assign(d, s, { goal: Object.assign(d.goal, s.goal), settings: Object.assign(d.settings, s.settings), ai: Object.assign(d.ai, s.ai) });
+      if (!o.skip || typeof o.skip !== 'object') o.skip = {};
+      if ((s.v || 1) < 2) {
+        /* přechod z původního 15–30min tréninku na denní plank: historie, váha a nastavení zůstávají,
+           úroveň začíná znovu (měří něco jiného); původní data se jednou uloží stranou */
+        try { if (!localStorage.getItem(STORE_KEY + '_pred_plankem')) localStorage.setItem(STORE_KEY + '_pred_plankem', raw); } catch (e) {}
+        o.v = 2; o.oldLevel = s.level || 0; o.level = 0; o.dayIdx = 0; o.lastDecayFor = null;
+        delete o.exOff; delete o.settings.maxMin;
+        o.sessions.forEach(x => { if (x.sec == null) x.old = 1; });
+        try { localStorage.setItem(STORE_KEY, JSON.stringify(o)); } catch (e) {}
+      }
+      return o;
     }
   } catch (e) {}
   return DEF();
@@ -60,99 +73,73 @@ function toast(msg, ms) {
 function modal(html) { $('#modalRoot').innerHTML = '<div class="modalbg" onclick="if(event.target===this)closeModal()"><div class="modal">' + html + '</div></div>'; }
 function closeModal() { $('#modalRoot').innerHTML = ''; }
 
-/* ======================= cviky, úroveň a dávkování ======================= */
+/* ======================= varianty planku, úroveň a sestavení ======================= */
 const FB = [
   null,
-  { e: '😵', t: 'Velmi těžké', s: 'Nedal jsem všechna opakování – uber', d: -1.0 },
-  { e: '😓', t: 'Těžké', s: 'Na hraně – nech to, nebo uber jen kousek', d: -0.2 },
-  { e: '🙂', t: 'Akorát', s: 'Standard – přidej jen trošičku', d: 0.25 },
+  { e: '😵', t: 'Velmi těžké', s: 'Forma padala nebo jsem to nevydržel – uber', d: -1.0 },
+  { e: '😓', t: 'Těžké', s: 'Čistě, ale na hraně – nech to, nebo uber kousek', d: -0.2 },
+  { e: '🙂', t: 'Akorát', s: 'Čistá forma, klidný dech – přidej trošičku', d: 0.25 },
   { e: '😎', t: 'Snadné', s: 'Šlo to dobře – přidej trochu', d: 0.6 },
   { e: '🚀', t: 'Velmi snadné', s: 'Příště mi naložte mnohem víc', d: 1.5 }
 ];
-const LMIN = -4, LMAX = 40;
-const offKey = e => e.fam || e.id;
-const lx = e => S.level + (S.exOff[offKey(e)] || 0);
+const LMIN = -4, LMAX = 15, TMIN = 60, TMAX = 120, TESTCAP = 120;
 const allowed = e => !(S.settings.shoulder === 'prisne' && e.sh > 0);
-function famList(key) { const l = window.CVIKY.list.filter(e => e.fam === key); return l.length ? l : (EX[key] ? [EX[key]] : []); }
-/* aktuální varianta pro rodinu / cvik (null = ještě zamčeno nebo nepovoleno) */
-function resolve(key) {
-  const vars = famList(key); if (!vars.length) return null;
-  const x = S.level + (S.exOff[vars[0].fam || vars[0].id] || 0);
-  let pick = null;
-  vars.forEach((e, i) => { if ((e.unlock || 0) <= x || (i === 0 && !e.unlock)) pick = e; });
-  if (!pick) return null;
-  if (!allowed(pick)) { const a = pick.alt && EX[pick.alt]; return a && allowed(a) ? a : null; }
-  return pick;
-}
-function dose(e, Lover) {
-  const [a, b, lo, hi] = e.lad, x = Lover != null ? Lover + (S.exOff[offKey(e)] || 0) : lx(e);
-  let v;
-  if (x < a) v = lo * Math.max(0.6, 1 + (x - a) * 0.1);   // pod startovní úrovní ubíráme (jen první variant)
-  else v = lo + (hi - lo) * clamp((x - a) / (b - a), 0, 1);
-  return e.type === 'time' ? Math.max(10, Math.round(v / 5) * 5) : Math.max(3, Math.round(v));
-}
-function doseTxt(e, d, short) {
-  const side = e.sides ? (short ? '/str.' : ' na každou stranu') : '';
-  return e.type === 'time' ? d + ' s' + side : d + '×' + side;
-}
-function estSec(e, d) {
-  const k = e.sides ? 2 : 1;
-  return e.type === 'time' ? d * k + 6 * k : d * (e.spr || 3) * k + (e.sides ? 6 : 0) + 4;
-}
+const unlocked = e => (e.unlock || 0) <= S.level;
+const usable = e => !!e && unlocked(e) && !S.skip[e.id];
 function lvlTxt(l) { return num(Math.max(0, l + 1), 1); }   // zobrazujeme od 1
+/* náhrada bez opory o ruce (první použitelná) */
+function altOf(e) { return [].concat(e.alt || []).map(id => EX[id]).find(a => usable(a) && allowed(a)) || null; }
+/* délka planku: 1:00 na úrovni 1, +4 s za každou úroveň, strop podle nastavení (nejvýš 2:00).
+   Těžší varianty (delší páka, méně opor) se odemykají rychleji, než roste čas – obtížnost má dělat páka, ne délka. */
+function levelSec(l) { return clamp(Math.round((TMIN + 4 * l) / 5) * 5, TMIN, clamp(S.settings.maxSec || TMAX, TMIN, TMAX)); }
+function targetSec(over) { return over || levelSec(S.level); }
 
-/* ----------------------------- sestavení tréninku ----------------------------- */
-function targetMin(over) {
-  if (over) return over;
-  return clamp(Math.round(15 + Math.max(0, S.level) * 0.75), 15, S.settings.maxMin || 30);
+/* vybere variantu pro slot: kandidáti jdou od nejtěžší; bere první odemčenou, která dnes ještě nebyla.
+   Ulehčené varianty (easy) jen tehdy, když nic jiného odemčeno není. */
+function pick(cands, used) {
+  const ok = [];
+  cands.map(id => EX[id]).filter(usable).forEach(e => { const x = allowed(e) ? e : altOf(e); if (x && ok.indexOf(x) < 0) ok.push(x); });
+  if (!ok.length) return null;
+  return ok.find(e => !used[e.id] && !e.easy) || ok.find(e => !e.easy) || ok[0];
+}
+/* rozdělí T sekund mezi varianty podle vah, po 5 s; pravá a levá strana vždy stejně. null = vyšly by moc krátké úseky */
+function distribute(segs, T) {
+  const sw = segs.reduce((a, s) => a + s.w, 0);
+  const out = segs.map(s => { const n = EX[s.id].sides ? 2 : 1; return { id: s.id, n, d: Math.max(5, Math.round(T * s.w / sw / n / 5) * 5) }; });
+  if (out.length > 1 && out.some(o => o.d < 10)) return null;
+  let diff = T - out.reduce((a, o) => a + o.d * o.n, 0), guard = 0;
+  while (diff !== 0 && guard++ < 60) {
+    const step = diff > 0 ? 5 : -5;
+    const c = out.filter(o => (o.n === 1 || Math.abs(diff) >= 10) && o.d + step >= 10).sort((a, b) => step > 0 ? a.d - b.d : b.d - a.d)[0];
+    if (!c) break;
+    c.d += step; diff -= step * c.n;
+  }
+  return out;
 }
 function buildPlan(dayIdx, over) {
-  const day = DNY[dayIdx % DNY.length], T = targetMin(over) * 60;
-  const L = Math.max(0, S.level);
-  const restEx = L < 8 ? 25 : L < 16 ? 20 : 15, restRound = L < 8 ? 60 : L < 16 ? 50 : 45;
-  const uniq = arr => { const seen = {}; return arr.filter(e => e && !seen[e.id] && (seen[e.id] = 1)); };
-  const warm = uniq(day.warm.map(resolve)).map(e => ({ id: e.id, d: dose(e) }));
-  const mob = uniq(day.mob.map(resolve)).map(e => ({ id: e.id, d: dose(e) }));
-  const cands = uniq(day.main.map(resolve)).map(e => ({ id: e.id, d: dose(e) }));
-  const sumEst = (items, gap) => items.reduce((s, it) => s + estSec(EX[it.id], it.d) + gap, 0);
-  const fixed = sumEst(warm, 8) + sumEst(mob, 10) + 20;
-  const mainEst = (n, r) => { const it = cands.slice(0, n); return r * sumEst(it, restEx) - restEx + (r - 1) * (restRound - restEx); };
-  // vybere počet cviků a kol, aby odhad co nejlépe seděl na cílovou délku (radši víc cviků než kol)
-  const maxN = Math.min(6, cands.length), maxR = T >= 25 * 60 ? 4 : 3;
-  let n = Math.min(4, cands.length), r = 2, best = Infinity;
-  for (let nn = Math.min(3, maxN); nn <= maxN; nn++) for (let rr = 2; rr <= maxR; rr++) {
-    const est = fixed + mainEst(nn, rr);
-    const cost = Math.abs(est - T) + (est > T + 150 ? 120 : 0) + (nn < 4 ? 180 : 0) + (rr > 3 ? 40 : 0) + (rr > nn - 1 ? 30 : 0);
-    if (cost < best) { best = cost; n = nn; r = rr; }
+  const di = ((dayIdx % DNY.length) + DNY.length) % DNY.length, day = DNY[di], used = {};
+  if (day.test) {            // test: jedna varianta v čisté formě co nejdéle, strop 2:00
+    const e = pick(day.slots[0].c, used) || EX[allowed(EX['plank-kolena']) ? 'plank-kolena' : 'dead-bug'];
+    return { day, dayIdx: di, test: true, segs: [{ id: e.id, n: 1, d: TESTCAP }], T: TESTCAP };
   }
-  const main = cands.slice(0, n);
-  return { day, dayIdx: dayIdx % DNY.length, warm, main, mob, rounds: r, restEx, restRound,
-    est: Math.round((fixed + mainEst(n, r)) / 60), target: Math.round(T / 60) };
+  const T = targetSec(over);
+  let segs = [];
+  day.slots.forEach(sl => { const e = pick(sl.c, used); if (e) { used[e.id] = 1; segs.push({ id: e.id, w: sl.w }); } });
+  if (!segs.length) segs = [{ id: allowed(EX['plank-kolena']) ? 'plank-kolena' : 'dead-bug', w: 1 }];
+  segs = segs.reduce((a, s) => { const l = a[a.length - 1]; if (l && l.id === s.id) l.w += s.w; else a.push({ id: s.id, w: s.w }); return a; }, []);   // stejné po sobě sloučit
+  let parts = distribute(segs, T);
+  while (!parts && segs.length > 1) { segs.pop(); parts = distribute(segs, T); }
+  return { day, dayIdx: di, segs: parts, T: parts.reduce((a, o) => a + o.d * o.n, 0) };
 }
 function planSteps(p) {
   const st = [];
-  const pushEx = (it, block, round) => {
-    const e = EX[it.id];
-    if (e.type === 'time' && e.sides) {
-      st.push({ t: 'ex', id: it.id, d: it.d, block, round, side: 'Pravá strana' });
-      st.push({ t: 'ex', id: it.id, d: it.d, block, round, side: 'Levá strana' });
-    } else st.push({ t: 'ex', id: it.id, d: it.d, block, round, side: e.sides ? 'Na každou stranu' : '' });
-  };
-  p.warm.forEach(it => pushEx(it, 'Rozcvička'));
-  st.push({ t: 'rest', sec: 20, label: 'Připrav se na hlavní část', drink: true });
-  for (let r = 1; r <= p.rounds; r++) {
-    p.main.forEach((it, i) => {
-      pushEx(it, 'Hlavní část', r);
-      const last = i === p.main.length - 1;
-      if (!last) st.push({ t: 'rest', sec: p.restEx, label: 'Pauza' });
-      else if (r < p.rounds) st.push({ t: 'rest', sec: p.restRound, label: 'Pauza mezi koly', drink: true });
-    });
-  }
-  st.push({ t: 'rest', sec: 15, label: 'Na podložku – protažení', drink: true });
-  p.mob.forEach(it => pushEx(it, 'Protažení'));
-  st.forEach((s, i) => { if (s.t === 'rest') { const nx = st.slice(i + 1).find(x => x.t === 'ex'); s.next = nx || null; } });
+  p.segs.forEach(s => {
+    if (s.n === 2) { st.push({ t: 'ex', id: s.id, d: s.d, side: 'Pravá strana' }); st.push({ t: 'ex', id: s.id, d: s.d, side: 'Levá strana' }); }
+    else st.push({ t: 'ex', id: s.id, d: s.d, side: '' });
+  });
   return st;
 }
+function exTags(e) { return (e.dyn ? '<span class="tag new">pohyb</span>' : '') + (e.sh ? '<span class="tag sh">předloktí</span>' : ''); }
 
 /* ============================== připomínky ============================== */
 const DRINK = [
@@ -195,39 +182,40 @@ function renderHeader() {
 }
 function renderDnes() {
   const doy = dayOfYear(), di = todayDay != null ? todayDay : S.dayIdx, p = buildPlan(di, todayOver);
-  const done = doneToday(), ls = lastSession();
-  const exRow = (it, mult) => { const e = EX[it.id]; return '<div class="exl"><span>' + esc(e.name) + (e.sh ? '<span class="tag sh">rameno</span>' : '') + '</span><span class="d">' + doseTxt(e, it.d, true) + (mult || '') + '</span></div>'; };
+  const done = doneToday(), ls = lastSession(), nSt = planSteps(p).length;
   const rules = [RULES[doy % RULES.length], RULES[(doy + 3) % RULES.length]];
   let h = '';
+  h += '<div class="card"><h3 style="margin:0;">' + p.day.emoji + ' Dnešní plank: ' + esc(p.day.name) + '</h3>';
+  const lt = lastTest();
+  if (p.test) h += '<div class="small muted" style="margin-top:4px;">Jednou za kolečko: drž jeden plank v čisté formě, dokud to jde (nejvýš 2:00). Skonči, jakmile klesají boky nebo zadržuješ dech. Podle výsledku se upraví úroveň.' + (lt ? ' Minule: <b style="color:var(--text)">' + mmss(lt.held) + '</b>.' : '') + '</div>';
+  else h += '<div class="small muted" style="margin-top:4px;">' + mmss(p.T) + ' čistého času · ' + (nSt > 1 ? nSt + ' ' + plural(nSt, 'část', 'části', 'částí') + ' hned po sobě' : 'vcelku') + ' · ' + esc(p.day.focus) + '</div>';
+  if (done) h += '<div class="small" style="margin-top:8px;color:var(--accent);font-weight:700;">✅ Dnes už máš hotovo. Další kolo je dobrovolné – důležité je přijít zase zítra.</div>';
+  h += '<div class="chips" style="margin-top:12px;">' + DNY.map((d, i) => '<button class="chip' + (i === p.dayIdx ? ' on' : '') + '" title="' + esc(d.name) + '" onclick="setTodayDay(' + i + ')">' + d.emoji + '</button>').join('') + '</div>';
+  if (!p.test) h += '<div class="chips" style="margin-top:8px;">' + [[null, 'Auto'], [60, '1:00'], [90, '1:30'], [120, '2:00']].map(([v, t]) => '<button class="chip' + (todayOver === v ? ' on' : '') + '" onclick="setTodayOver(' + v + ')">' + t + '</button>').join('') + '</div>';
+  h += '<div class="blk">' + p.segs.map(s => { const e = EX[s.id]; return '<div class="exl"><span>' + esc(e.name) + exTags(e) + '</span><span class="d">' + (p.test ? 'co nejdéle' : (s.n === 2 ? '2× ' : '') + s.d + ' s') + '</span></div>'; }).join('') + '</div>';
+  h += '<button class="btn primary big" style="margin-top:14px;" onclick="startRun()">▶ ' + (p.test ? 'Začít test' : 'Začít plank') + '</button>' +
+    '<div class="note" style="margin-top:10px;text-align:center;">Pohled na podlahu · vtáhni břicho · stiskni hýždě a stehna · nádech na 4, výdech na 6</div></div>';
+  h += '<div class="grid3"><div class="stat"><span>Tento týden</span><b>' + weekCount() + '×</b></div><div class="stat"><span>Série dní</span><b>' + streak() + '</b></div><div class="stat"><span>Celkem dní</span><b>' + new Set(S.sessions.map(s => s.date)).size + '</b></div></div>';
+  h += chalCard(false);
   h += '<div class="card remind"><div class="big">' + esc(DRINK[doy % DRINK.length]) + '</div>' +
     '<div class="small" style="margin-top:8px;">' + esc(rules[0]) + '<br>' + esc(rules[1]) + '</div>' +
     '<div class="rules"><span>🍟 brambůrky</span><span>🍬 sladkosti</span><span>🍳 smažené</span><span>🥤 slazené pití</span><span>🍺 pivo</span></div></div>';
-  h += '<div class="card"><div class="row between"><h3 style="margin:0;">' + p.day.emoji + ' Dnešní trénink: ' + esc(p.day.name) + '</h3></div>';
-  h += '<div class="small muted" style="margin-top:4px;">≈ ' + p.est + ' min · hlavní část ' + p.rounds + '× kolo · bez pomůcek, jen židle, stupínek a podložka</div>';
-  if (done) h += '<div class="small" style="margin-top:8px;color:var(--accent);font-weight:700;">✅ Dnes už máš odcvičeno. Klidně si dej i další, ale odpočinek je taky trénink.</div>';
-  h += '<div class="chips" style="margin-top:12px;">' + DNY.map((d, i) => '<button class="chip' + (i === p.dayIdx ? ' on' : '') + '" onclick="setTodayDay(' + i + ')">' + d.emoji + ' ' + d.id + '</button>').join('') +
-    '<span style="flex:1"></span>' + [[null, 'Auto'], [15, '15'], [20, '20'], [30, '30']].map(([v, t]) => '<button class="chip' + (todayOver === v ? ' on' : '') + '" onclick="setTodayOver(' + v + ')">' + t + (v ? ' min' : '') + '</button>').join('') + '</div>';
-  h += '<div class="blk"><h4>Rozcvička</h4>' + p.warm.map(it => exRow(it)).join('') + '</div>';
-  h += '<div class="blk"><h4>Hlavní část · ' + p.rounds + ' ' + plural(p.rounds, 'kolo', 'kola', 'kol') + '</h4>' + p.main.map(it => exRow(it)).join('') + '</div>';
-  h += '<div class="blk"><h4>Protažení (kyčle & fotbal)</h4>' + p.mob.map(it => exRow(it)).join('') + '</div>';
-  h += '<button class="btn primary big" style="margin-top:14px;" onclick="startRun()">▶ Začít trénink</button></div>';
-  h += '<div class="grid3"><div class="stat"><span>Tento týden</span><b>' + weekCount() + '×</b></div><div class="stat"><span>Série dní</span><b>' + streak() + '</b></div><div class="stat"><span>Celkem</span><b>' + S.sessions.length + '</b></div></div>';
   const w = lastWeight();
   if (w && S.goal.target) {
     const rest = w.kg - S.goal.target;
     h += '<div class="card soft"><div class="row between"><span>⚖️ Poslední váha <b>' + num(w.kg) + ' kg</b></span><span class="muted small">' + (rest > 0 ? 'do cíle ' + num(rest) + ' kg' : '🎉 cíl splněn') + '</span></div></div>';
   } else h += '<div class="card soft small muted">⚖️ Nastav si cíl hubnutí a zapisuj váhu v záložce <b>Váha</b>.</div>';
-  if (ls) h += '<div class="small muted" style="text-align:center;margin:8px 0;">Poslední trénink: ' + fmtD(ls.date) + ' · ' + (FB[ls.fb] ? FB[ls.fb].e + ' ' + FB[ls.fb].t : 'neohodnoceno') + '</div>';
+  if (ls) h += '<div class="small muted" style="text-align:center;margin:8px 0;">Naposledy: ' + fmtD(ls.date) + ' · ' + (FB[ls.fb] ? FB[ls.fb].e + ' ' + FB[ls.fb].t : ls.test ? '🏆 test ' + mmss(ls.held) : 'neohodnoceno') + '</div>';
   $('#v-dnes').innerHTML = h;
 }
 function setTodayDay(i) { todayDay = i; renderDnes(); }
 function setTodayOver(v) { todayOver = v; renderDnes(); }
 
-/* ============================ průvodce tréninkem ============================ */
+/* ============================ průvodce plankem ============================ */
 let R = null, tickH = null, wakeLock = null;
 function startRun() {
   const di = todayDay != null ? todayDay : S.dayIdx, p = buildPlan(di, todayOver);
-  R = { p, steps: planSteps(p), i: 0, t0: Date.now(), phase: null, left: 0, total: 0, paused: false, endAt: 0, items: {}, swapped: {} };
+  R = { p, steps: planSteps(p), i: 0, t0: Date.now(), phase: null, left: 0, total: 0, paused: false, endAt: 0, held: 0, doneN: 0, eased: 0, cueI: 0, cueAt: 0, pushSaid: false, brPh: null };
   requestWake();
   audioInit();
   enterStep();
@@ -237,12 +225,9 @@ function enterStep() {
   const s = curStep();
   if (!s) return showFeedback();
   R.paused = false;
-  if (s.t === 'rest') { setTimer(s.sec, 'rest'); if (s.next) say((s.label === 'Pauza' ? 'Pauza. ' : s.label + '. ') + 'Další: ' + EX[s.next.id].name); }
-  else {
-    const e = EX[s.id];
-    if (e.type === 'time') { setTimer(5, 'prep'); say(e.name + (s.side && s.side !== 'Na každou stranu' ? ', ' + s.side : '') + '. ' + s.d + ' sekund. Připrav se.'); }
-    else { R.phase = 'reps'; clearInterval(tickH); say(e.name + '. ' + s.d + ' opakování' + (e.sides ? ' na každou stranu' : '')); }
-  }
+  const e = EX[s.id], prep = clamp(+S.settings.prep || 5, 3, 10);
+  setTimer(R.i === 0 ? prep + 3 : prep, 'prep');
+  say(R.p.test ? e.name + '. Drž co nejdéle v čisté formě. Připrav se.' : e.name + (s.side ? ', ' + s.side : '') + '. ' + s.d + ' sekund.' + (R.i === 0 ? ' Připrav se.' : ''));
   renderRun();
 }
 setInterval(() => { const el = document.getElementById('runEl'); if (el && R) el.textContent = mmss((Date.now() - R.t0) / 1000); }, 1000);
@@ -251,123 +236,176 @@ function setTimer(sec, phase) {
   clearInterval(tickH); tickH = setInterval(tick, 200);
 }
 function tick() {
-  if (!R || R.paused || !R.phase || R.phase === 'reps') return;
+  if (!R || R.paused || !R.phase) return;
   const left = Math.max(0, (R.endAt - Date.now()) / 1000), whole = Math.ceil(left);
   if (whole !== Math.ceil(R.left)) {
     if (whole <= 3 && whole > 0 && R.lastBeep !== whole) { R.lastBeep = whole; beep(880, 0.08, 0.15); vib(30); }
   }
   R.left = left;
-  const el = $('#runTimer'); if (el) el.textContent = R.phase === 'prep' ? Math.ceil(left) : mmss(Math.ceil(left));
+  if (R.phase === 'work') { coach(R.total - left, left); breathe(R.total - left); }
+  const el = $('#runTimer'); if (el) el.textContent = R.phase === 'prep' ? Math.ceil(left) : mmss(R.p.test ? Math.floor(R.total - left) : Math.ceil(left));
   const bar = $('#runTbar'); if (bar) bar.style.width = (100 * (1 - left / R.total)) + '%';
   if (left <= 0) {
     clearInterval(tickH);
-    if (R.phase === 'prep') { beep(1320, 0.18, 0.2); vib(80); setTimer(curStep().d, 'work'); renderRun(); }
-    else if (R.phase === 'work') { beep(660, 0.25, 0.22); setTimeout(() => beep(990, 0.3, 0.22), 260); vib([90, 60, 90]); markDone(); next(); }
-    else { beep(1320, 0.2, 0.2); vib(60); next(); }
+    if (R.phase === 'prep') { beep(1320, 0.18, 0.2); vib(80); setTimer(curStep().d, 'work'); R.cueAt = R.p.test ? 10 : 6; R.pushSaid = false; R.brPh = null; renderRun(); }
+    else { beep(660, 0.25, 0.22); setTimeout(() => beep(990, 0.3, 0.22), 260); vib([90, 60, 90]); markDone(); next(); }
   }
 }
-function markDone() { const s = curStep(); if (s && s.t === 'ex') R.items[s.id] = (R.items[s.id] || 0) + 1; }
+/* hlasový kouč během výdrže: po 10 s krátký pokyn k technice; v testu hlásí čas; na konci poslední části povzbudí */
+const TEST_SAY = { 30: 'Třicet sekund.', 60: 'Jedna minuta.', 90: 'Minuta třicet.' };
+function coach(el, left) {
+  const s = curStep(), cues = window.CVIKY.hlas[EX[s.id].vc] || [], last = R.i === R.steps.length - 1;
+  if (el >= R.cueAt) {
+    const at = R.cueAt; R.cueAt += 10;
+    if (left > 4) {
+      if (R.p.test && TEST_SAY[at]) say(TEST_SAY[at]);
+      else if (cues.length && (R.p.test || !(last && left <= 13))) say(cues[R.cueI++ % cues.length]);
+    }
+  }
+  if (!R.p.test && last && !R.pushSaid && R.total >= 20 && left <= 10) { R.pushSaid = true; say('Hlava říká přestaň. Ještě ne. Dýchej.'); }
+}
+/* dechové tempo: nádech 4 s, výdech 6 s (pomalý výdech uklidňuje; zadržený dech při výdrži zvedá tlak) */
+function breathe(el) {
+  if (S.settings.breath === 'off') return;
+  const c = el % 10, inh = c < 4, box = $('#runBreath');
+  if (box) {
+    box.querySelector('span').textContent = inh ? 'Nádech ' + (Math.floor(c) + 1) : 'Výdech ' + (Math.floor(c - 4) + 1);
+    box.querySelector('i').style.transform = 'scale(' + (inh ? 0.5 + 0.5 * c / 4 : 1 - 0.5 * (c - 4) / 6).toFixed(3) + ')';
+  }
+  const ph = inh ? 'in' : 'out';
+  if (ph !== R.brPh) { R.brPh = ph; if (S.settings.breath === 'zvuk') beep(inh ? 392 : 262, inh ? 0.5 : 0.8, 0.06); }
+}
+/* forma padá → zbytek části na kolenou (čistých pár vteřin je víc než dlouhé trápení) */
+function easeDown() {
+  const s = curStep(), k = s && EX[EX[s.id].knee];
+  if (!k || !allowed(k) || R.p.test) return;
+  s.id = k.id; R.eased++;
+  toast('👍 Na kolena – čistá forma je víc než číslo na stopkách.'); say('Na kolena. Drž linii.');
+  renderRun();
+}
+/* započítá odcvičený čas aktuální části (i když ji ukončíš dřív tlačítkem Hotovo) */
+function markDone() {
+  const s = curStep(); if (!s || R.phase !== 'work') return;
+  const sec = Math.round(R.total - R.left);
+  if (sec >= 3) { R.held += sec; R.doneN++; }
+}
 function next() { R.i++; enterStep(); }
 function prev() { if (R.i > 0) { R.i--; enterStep(); } }
-function repsDone() { beep(990, 0.12, 0.18); vib(40); markDone(); next(); }
 function togglePause() {
   if (!R) return;
   if (R.paused) { R.paused = false; R.endAt = Date.now() + R.left * 1000; } else R.paused = true;
   renderRun();
 }
-function addRest(sec) { R.endAt += sec * 1000; R.total += sec; R.left += sec; }
-function exOffset(id, delta) {
-  const e = EX[id], k = offKey(e);
-  S.exOff[k] = clamp((S.exOff[k] || 0) + delta, -8, 8); if (Math.abs(S.exOff[k]) < 0.01) delete S.exOff[k];
-  save(); toast(delta < 0 ? '👍 Příště u „' + e.name + '“ uberu' : '💪 Příště u „' + e.name + '“ přidám');
-}
 function swapEx() {
-  const s = curStep(), e = EX[s.id], a = e.alt && EX[e.alt];
+  const s = curStep(), e = EX[s.id], a = altOf(e);
   if (!a) return;
-  R.steps.forEach(x => { if (x.id === s.id) { x.id = a.id; x.d = dose(a); } if (x.next && x.next.id === e.id) x.next = Object.assign({}, x.next, { id: a.id }); });
+  R.steps.forEach((x, i) => { if (i >= R.i && x.id === e.id) { x.id = a.id; if (!a.sides) x.side = ''; } });
   toast('🔁 Vyměněno za: ' + a.name); enterStep();
 }
-function runBlockLabel(s) {
-  if (s.t === 'rest') return s.label;
-  return s.block + (s.round ? ' · kolo ' + s.round + '/' + R.p.rounds : '');
+function setSkip(id, on) {
+  if (on) S.skip[id] = 1; else delete S.skip[id];
+  save();
+  toast(on ? '🚫 „' + EX[id].name + '“ už nezařadím. Vrátíš ji v záložce Varianty.' : '↩ „' + EX[id].name + '“ zase zařazuji.', 3200);
+  if (!(R && !R.finished)) renderAll();
 }
 function renderRun() {
   const s = curStep(); if (!s) return;
-  const exSteps = R.steps.filter(x => x.t === 'ex').length, doneEx = R.steps.slice(0, R.i).filter(x => x.t === 'ex').length;
-  let h = '<div class="run"><div class="top"><button class="btn sm" onclick="askQuit()">✕</button><div class="lbl"><b>' + esc(runBlockLabel(s)) + '</b>cvik ' + Math.min(exSteps, doneEx + (s.t === 'ex' ? 1 : 0)) + ' / ' + exSteps + ' · <span id="runEl">' + mmss((Date.now() - R.t0) / 1000) + '</span></div>' +
+  const e = EX[s.id], n = R.steps.length, nx = R.steps[R.i + 1], a = altOf(e), test = R.p.test, kn = !test && e.knee && EX[e.knee] && allowed(EX[e.knee]);
+  const tot = R.steps.reduce((x, y) => x + y.d, 0), before = R.steps.slice(0, R.i).reduce((x, y) => x + y.d, 0);
+  let h = '<div class="run"><div class="top"><button class="btn sm" onclick="askQuit()">✕</button><div class="lbl"><b>' + esc(R.p.day.emoji + ' ' + R.p.day.name) + '</b>část ' + (R.i + 1) + ' / ' + n + ' · <span id="runEl">' + mmss((Date.now() - R.t0) / 1000) + '</span></div>' +
     '<button class="btn sm" onclick="prev()" title="Zpět">⏮</button><button class="btn sm" onclick="next()" title="Přeskočit">⏭</button></div>' +
-    '<div class="bar"><i style="width:' + (100 * doneEx / exSteps) + '%"></i></div><div class="body">';
-  if (s.t === 'rest') {
-    h += '<div class="timer rest" id="runTimer">' + mmss(R.left) + '</div><div class="bar" style="margin:0 0 10px;"><i id="runTbar" style="width:0"></i></div>';
-    h += '<div class="row" style="justify-content:center;"><button class="btn sm" onclick="addRest(15)">+15 s</button><button class="btn sm" onclick="togglePause()">' + (R.paused ? '▶ Pokračovat' : '⏸ Pauza') + '</button><button class="btn sm primary" onclick="next()">Jdu na to ▶</button></div>';
-    if (s.drink) h += '<div class="drink">💧 Napij se! Pár doušků vody.</div>';
-    if (s.next) {
-      const e = EX[s.next.id];
-      h += '<div class="small muted" style="margin-top:14px;">Další cvik</div><div class="exname" style="margin-top:2px;">' + esc(e.name) + '</div><div class="muted">' + doseTxt(e, s.next.d) + (s.next.side && s.next.side !== 'Na každou stranu' ? ' · ' + s.next.side : '') + '</div>';
-      h += '<canvas class="fitanim" data-anim="' + e.id + '" style="margin-top:10px;"></canvas>';
-      h += '<ul class="cues">' + e.cues.map(c => '<li>' + esc(c) + '</li>').join('') + '</ul>';
-    }
-  } else {
-    const e = EX[s.id];
-    h += '<canvas class="fitanim" data-anim="' + e.id + '" id="runCv"></canvas><div class="phase" id="runPhase"></div>';
-    h += '<div class="exname">' + esc(e.name) + '</div>' + (s.side ? '<div class="muted" style="font-weight:700;">' + esc(s.side) + '</div>' : '');
-    if (e.type === 'time') {
-      if (R.phase === 'prep') h += '<div class="small muted" style="text-align:center;margin-top:10px;">Připrav se – ' + s.d + ' s</div><div class="timer prep" id="runTimer">' + Math.ceil(R.left) + '</div>';
-      else h += '<div class="timer" id="runTimer">' + mmss(R.left) + '</div>';
-      h += '<div class="bar" style="margin:0 0 12px;"><i id="runTbar" style="width:0"></i></div>';
-      h += '<div class="row" style="justify-content:center;"><button class="btn" onclick="togglePause()">' + (R.paused ? '▶ Pokračovat' : '⏸ Pauza') + '</button><button class="btn" onclick="markDone();next()">Hotovo ✓</button></div>';
-    } else {
-      h += '<div class="dose">' + s.d + '× <small>' + (e.sides ? 'na každou stranu' : 'opakování') + '</small></div>';
-      h += '<button class="btn primary big" onclick="repsDone()">Hotovo ✓</button>';
-    }
-    h += '<ul class="cues">' + e.cues.map(c => '<li>' + esc(c) + '</li>').join('') + '</ul><div class="why">⚽ ' + esc(e.why) + '</div>';
-    h += '<div class="row wrapf" style="margin-top:14px;"><button class="btn sm" onclick="exOffset(\'' + e.id + '\',-1.5)">😓 Příště lehčí</button><button class="btn sm" onclick="exOffset(\'' + e.id + '\',1.5)">💪 Příště těžší</button>' +
-      (e.alt && EX[e.alt] && allowed(EX[e.alt]) ? '<button class="btn sm" onclick="swapEx()">🔁 Vyměnit (' + esc(EX[e.alt].name) + ')</button>' : '') + '</div>';
-    if (e.sh) h += '<div class="note warn" style="margin-top:8px;">🦾 Mírně zatěžuje rameno. Při bolesti hned přestaň a dej „Vyměnit“.</div>';
-  }
+    '<div class="bar"><i style="width:' + (100 * before / tot) + '%"></i></div><div class="body">';
+  h += '<canvas class="fitanim" data-anim="' + e.id + '" id="runCv"></canvas><div class="phase" id="runPhase"></div>';
+  h += '<div class="exname">' + esc(e.name) + '</div>' + (s.side ? '<div class="muted" style="font-weight:700;">' + esc(s.side) + '</div>' : '');
+  if (R.phase === 'prep') h += '<div class="small muted" style="text-align:center;margin-top:10px;">Připrav se – ' + s.d + ' s</div><div class="timer prep" id="runTimer">' + Math.ceil(R.left) + '</div>';
+  else h += (test ? '<div class="small muted" style="text-align:center;margin-top:10px;">Drž v čisté formě co nejdéle · strop ' + mmss(TESTCAP) + '</div>' : '') + '<div class="timer" id="runTimer">' + mmss(test ? Math.floor(R.total - R.left) : Math.ceil(R.left)) + '</div>';
+  h += '<div class="bar" style="margin:0 0 12px;"><i id="runTbar" style="width:0"></i></div>';
+  if (R.phase === 'work' && S.settings.breath !== 'off') h += '<div class="breath" id="runBreath"><i></i><span>Nádech 1</span></div>';
+  h += '<div class="row" style="justify-content:center;"><button class="btn" onclick="togglePause()">' + (R.paused ? '▶ Pokračovat' : '⏸ Pauza') + '</button><button class="btn" onclick="markDone();next()">' + (test ? 'Konec ✋' : 'Hotovo ✓') + '</button></div>';
+  if (kn) h += '<div class="row" style="justify-content:center;margin-top:10px;"><button class="btn sm" onclick="easeDown()">🦵 Forma padá – na kolena</button></div>';
+  h += '<div class="small muted" style="text-align:center;margin-top:12px;">' + (test ? 'Skonči, jakmile klesají boky nebo zadržuješ dech.' : nx ? 'Potom: <b style="color:var(--text)">' + esc(EX[nx.id].name) + (nx.side ? ' – ' + esc(nx.side.toLowerCase()) : '') + '</b> · ' + nx.d + ' s' : 'Poslední část 🏁') + '</div>';
+  h += '<ul class="cues">' + e.cues.map(c => '<li>' + esc(c) + '</li>').join('') + '</ul><div class="why">💡 ' + esc(e.why) + '</div>';
+  h += '<div class="row wrapf" style="margin-top:14px;">' + (a ? '<button class="btn sm" onclick="swapEx()">🔁 Vyměnit (' + esc(a.name) + ')</button>' : '') +
+    '<button class="btn sm" onclick="setSkip(\'' + e.id + '\',true)">🚫 Příště nezařazovat</button></div>';
+  if (e.sh) h += '<div class="note warn" style="margin-top:8px;">🦾 Opora o předloktí – mírná zátěž ramene. Při bolesti hned přestaň' + (a ? ' a dej „Vyměnit“.' : '.') + '</div>';
   h += '</div></div>';
   $('#runRoot').innerHTML = h;
   const cv = document.getElementById('runCv'); if (cv) cv._label = document.getElementById('runPhase');
+  animHold(R.phase === 'work' && !e.dyn);
 }
-if (window.FitAnim) window.FitAnim.onPhase = (cv, info) => { if (cv._label) cv._label.textContent = info.label || ''; };
+/* při výdrži statické varianty stojí animace v cílové poloze (při přípravě a u pohybových variant běží) */
+function animHold(on) { if (window.FitAnim) window.FitAnim.freeze = on ? 1 : null; }
+if (window.FitAnim) window.FitAnim.onPhase = (cv, info) => { if (cv._label) cv._label.textContent = info.phase === 'freeze' ? 'Drž a dýchej' : (info.label || ''); };
 function askQuit() {
-  modal('<h3>Ukončit trénink?</h3><p class="small muted">Odcvičeno ' + mmss((Date.now() - R.t0) / 1000) + '. Můžeš ho i tak ohodnotit – úroveň se pak upraví.</p>' +
-    '<div class="fb"><button onclick="closeModal()">▶ Pokračovat v tréninku</button><button onclick="closeModal();showFeedback(true)">✔ Ukončit a ohodnotit</button><button class="danger" onclick="closeModal();endRun()">🗑 Zahodit (neukládat)</button></div>');
+  modal('<h3>Ukončit plank?</h3><p class="small muted">V planku zatím ' + mmss(R.held) + '. Můžeš ho i tak ohodnotit – úroveň se pak upraví.</p>' +
+    '<div class="fb"><button onclick="closeModal()">▶ Pokračovat</button><button onclick="closeModal();showFeedback(true)">✔ Ukončit a ohodnotit</button><button class="danger" onclick="closeModal();endRun()">🗑 Zahodit (neukládat)</button></div>');
 }
-function endRun() { clearInterval(tickH); R = null; $('#runRoot').innerHTML = ''; releaseWake(); try { speechSynthesis.cancel(); } catch (e) {} renderAll(); }
+function endRun() { clearInterval(tickH); animHold(false); R = null; $('#runRoot').innerHTML = ''; releaseWake(); try { speechSynthesis.cancel(); } catch (e) {} renderAll(); }
 function showFeedback(partial) {
-  clearInterval(tickH);
-  R.partial = !!partial; R.min = Math.max(1, Math.round((Date.now() - R.t0) / 60000));
+  if (R.p.test) return finishTest();
+  clearInterval(tickH); animHold(false);
+  R.phase = null; R.partial = !!partial; R.min = Math.max(1, Math.round((Date.now() - R.t0) / 60000));
   say('Hotovo! Jak to šlo?');
-  let h = '<div class="run"><div class="body" style="padding-top:28px;"><div style="font-size:48px;text-align:center;">🏁</div><div class="exname" style="text-align:center;">' + (partial ? 'Trénink ukončen' : 'Skvělá práce, Martine!') + '</div>' +
-    '<div class="muted" style="text-align:center;">' + R.min + ' min · ' + esc(R.p.day.name) + '</div><div class="drink">💧 Teď hned vypij velkou sklenici vody!</div>' +
-    '<h3 style="margin-top:18px;">Jak náročné to bylo?</h3><div class="fb">';
+  let h = '<div class="run"><div class="body" style="padding-top:28px;"><div style="font-size:48px;text-align:center;">🏁</div><div class="exname" style="text-align:center;">' + (partial ? 'Plank ukončen' : 'Skvělá práce, Martine!') + '</div>' +
+    '<div class="muted" style="text-align:center;">V planku ' + mmss(R.held) + ' · ' + esc(R.p.day.name) + '</div><div class="drink">💧 Teď hned vypij sklenici vody!</div>' +
+    '<h3 style="margin-top:18px;">Jak náročné to bylo?</h3><div class="note" style="margin-bottom:8px;">Hodnoť podle formy, ne podle času: 40 čistých vteřin je víc než 60 odbytých.</div><div class="fb">';
   for (let i = 1; i <= 5; i++) h += '<button onclick="finishRun(' + i + ')"><span class="e">' + FB[i].e + '</span><span>' + FB[i].t + '<small>' + FB[i].s + '</small></span></button>';
   h += '</div></div></div>';
   $('#runRoot').innerHTML = h;
 }
 function finishRun(fb) {
-  const l0 = S.level, mainIds = R.p.main.map(it => it.id);
+  const l0 = S.level, t0 = levelSec(l0);
   let d = FB[fb].d;
-  if (R.partial && d > 0) d = d / 2;                       // nedokončený trénink přidává jen napůl
+  if (R.partial && d > 0) d = d / 2;                       // nedokončený plank přidává jen napůl
   const prevS = lastSession();
   if (fb === 1 && prevS && prevS.fb === 1) d = -1.5;        // podruhé za sebou velmi těžké – uber víc
-  const unlockedBefore = window.CVIKY.list.filter(e => (e.unlock || 0) <= l0).map(e => e.id);
-  const before = {}; mainIds.forEach(id => { before[id] = dose(EX[id]); });
+  if (R.eased && d > 0) d = 0;                             // musel jsi na kolena – nepřidávám
+  if (!S.challenge) S.challenge = { start: dateStr() };
+  const unlockedBefore = window.CVIKY.list.filter(unlocked).map(e => e.id);
+  const ids = []; R.steps.forEach(x => { if (ids.indexOf(x.id) < 0) ids.push(x.id); });
   S.level = clamp(Math.round((l0 + d) * 100) / 100, LMIN, LMAX);
-  S.sessions.push({ date: dateStr(), day: R.p.day.id, min: R.min, fb, l0, l1: S.level, items: mainIds, done: R.steps.slice(0, R.i).filter(x => x.t === 'ex').length, total: R.steps.filter(x => x.t === 'ex').length });
-  S.dayIdx = (R.p.dayIdx + 1) % DNY.length; todayDay = null;
+  S.sessions.push({ date: dateStr(), day: R.p.day.id, sec: R.p.T, held: R.held, min: R.min, fb, l0, l1: S.level, items: ids, done: R.doneN, total: R.steps.length });
+  S.dayIdx = (R.p.dayIdx + 1) % DNY.length; todayDay = null; todayOver = null;
   save();
-  const changes = [];
-  mainIds.forEach(id => { const e = EX[id], b = before[id], a = dose(e); if (a !== b) changes.push(e.name + ': ' + doseTxt(e, b, true) + ' → ' + doseTxt(e, a, true)); });
-  const nowUnl = window.CVIKY.list.filter(e => (e.unlock || 0) <= S.level && unlockedBefore.indexOf(e.id) < 0 && allowed(e));
+  const t1 = levelSec(S.level);
+  const nowUnl = window.CVIKY.list.filter(e => unlocked(e) && unlockedBefore.indexOf(e.id) < 0 && allowed(e));
   const nextDay = DNY[S.dayIdx];
   let h = '<div class="run"><div class="body" style="padding-top:28px;"><div style="font-size:48px;text-align:center;">' + FB[fb].e + '</div><div class="exname" style="text-align:center;">Uloženo</div>' +
     '<div class="card"><div class="row between"><span>Úroveň</span><b>' + lvlTxt(l0) + ' → ' + lvlTxt(S.level) + '</b></div>' +
-    '<div class="small muted" style="margin-top:6px;">' + (d > 0.9 ? 'Příště ti pořádně přidám 🚀' : d > 0.4 ? 'Příště trochu přidám 💪' : d > 0 ? 'Příště jen o chloupek víc.' : d === 0 ? 'Příště stejně.' : d > -0.5 ? 'Příště skoro stejně, jen kousek uberu.' : 'Příště uberu, ať to zvládneš celé 👍') + '</div>' +
-    (changes.length ? '<div class="small" style="margin-top:8px;">' + changes.slice(0, 6).map(esc).join('<br>') + '</div>' : '') + '</div>';
+    '<div class="row between" style="margin-top:6px;"><span>Délka planku</span><b>' + (t1 !== t0 ? mmss(t0) + ' → ' + mmss(t1) : mmss(t1)) + '</b></div>' +
+    '<div class="small muted" style="margin-top:6px;">' + (R.eased && d === 0 ? 'Šel jsi na kolena – dobře, forma má přednost. Příště stejně.' : d > 0.9 ? 'Příště ti pořádně přidám 🚀' : d > 0.4 ? 'Příště trochu přidám 💪' : d > 0 ? 'Příště jen o chloupek víc.' : d === 0 ? 'Příště stejně.' : d > -0.5 ? 'Příště skoro stejně, jen kousek uberu.' : 'Příště uberu, ať to vydržíš celé 👍') +
+    (t1 >= TMAX && d > 0 ? ' Čas už je na stropu 2:00 – dál přidávám jen těžší varianty (páka místo času).' : '') + '</div></div>';
   if (nowUnl.length) h += '<div class="card"><b>🔓 Nově odemčeno:</b><div class="small" style="margin-top:6px;">' + nowUnl.map(e => esc(e.name)).join('<br>') + '</div></div>';
-  h += '<div class="card soft small">Příští trénink: <b>' + nextDay.emoji + ' ' + esc(nextDay.name) + '</b><br>' + esc(RULES[(dayOfYear() + 1) % RULES.length]) + '</div>';
+  h += '<div class="card soft small">Zítra: <b>' + nextDay.emoji + ' ' + esc(nextDay.name) + '</b> – ' + esc(nextDay.focus) + '<br>' + esc(RULES[(dayOfYear() + 1) % RULES.length]) + '</div>';
+  h += '<button class="btn primary big" onclick="endRun()">Zavřít</button></div></div>';
+  $('#runRoot').innerHTML = h;
+  R.finished = true;
+}
+/* test: jak dlouho vydržíš jeden plank v čisté formě (bez dotazu na náročnost – úroveň se řídí výsledkem) */
+function lastTest() { const t = S.sessions.filter(s => s.test); return t.length ? t[t.length - 1] : null; }
+function bestTest() { return S.sessions.filter(s => s.test).reduce((a, s) => Math.max(a, s.held || 0), 0); }
+function finishTest() {
+  clearInterval(tickH); animHold(false);
+  R.phase = null; R.min = Math.max(1, Math.round((Date.now() - R.t0) / 60000));
+  const l0 = S.level, T = levelSec(l0), held = R.held, prevT = lastTest(), id = R.steps[0].id;
+  const d = held >= TESTCAP ? 1 : held >= T ? 0.6 : held >= T - 15 ? 0.25 : held >= T - 30 ? 0 : -0.5;
+  const unlockedBefore = window.CVIKY.list.filter(unlocked).map(e => e.id);
+  if (!S.challenge) S.challenge = { start: dateStr() };
+  S.level = clamp(Math.round((l0 + d) * 100) / 100, LMIN, LMAX);
+  S.sessions.push({ date: dateStr(), day: R.p.day.id, test: 1, sec: TESTCAP, held, min: R.min, fb: 0, l0, l1: S.level, items: [id], done: held >= 3 ? 1 : 0, total: 1 });
+  S.dayIdx = (R.p.dayIdx + 1) % DNY.length; todayDay = null; todayOver = null;
+  save();
+  say('Hotovo. ' + (held >= 60 ? Math.floor(held / 60) + ' ' + plural(Math.floor(held / 60), 'minuta', 'minuty', 'minut') + ' ' : '') + (held % 60 ? held % 60 + ' sekund.' : ''));
+  const nowUnl = window.CVIKY.list.filter(e => unlocked(e) && unlockedBefore.indexOf(e.id) < 0 && allowed(e)), nextDay = DNY[S.dayIdx], t1 = levelSec(S.level);
+  let h = '<div class="run"><div class="body" style="padding-top:28px;"><div style="font-size:48px;text-align:center;">🏆</div><div class="exname" style="text-align:center;">' + esc(EX[id].name) + ': ' + mmss(held) + '</div>' +
+    '<div class="muted" style="text-align:center;">' + (prevT ? (held >= prevT.held ? '+' : '−') + mmss(Math.abs(held - prevT.held)) + ' proti minulému testu (' + fmtD(prevT.date) + ')' : 'První test – máš výchozí hodnotu.') + '</div>' +
+    '<div class="drink">💧 Teď hned vypij sklenici vody!</div>' +
+    '<div class="card"><div class="row between"><span>Úroveň</span><b>' + lvlTxt(l0) + ' → ' + lvlTxt(S.level) + '</b></div>' +
+    '<div class="row between" style="margin-top:6px;"><span>Délka denního planku</span><b>' + (t1 !== T ? mmss(T) + ' → ' + mmss(t1) : mmss(t1)) + '</b></div>' +
+    '<div class="small muted" style="margin-top:6px;">' + (held >= TESTCAP ? 'Čisté 2 minuty. Delší výdrž už moc nepřidá – těžší se plank dělá pákou, ne časem. Přidávám těžší varianty.' :
+      'Pro srovnání: ve studii se 168 studenty (18–25 let) vydrželi muži v průměru 1:58, polovina z nich aspoň 1:50.') + '</div></div>';
+  if (nowUnl.length) h += '<div class="card"><b>🔓 Nově odemčeno:</b><div class="small" style="margin-top:6px;">' + nowUnl.map(e => esc(e.name)).join('<br>') + '</div></div>';
+  h += '<div class="card soft small">Zítra: <b>' + nextDay.emoji + ' ' + esc(nextDay.name) + '</b> – ' + esc(nextDay.focus) + '</div>';
   h += '<button class="btn primary big" onclick="endRun()">Zavřít</button></div></div>';
   $('#runRoot').innerHTML = h;
   R.finished = true;
@@ -505,76 +543,130 @@ function weightChart() {
 }
 
 /* ============================== Pokrok ============================== */
+const dayById = id => DNY.find(x => x.id === id) || null;
+function hms(sec) { sec = Math.round(sec); return sec >= 3600 ? Math.floor(sec / 3600) + ' h ' + Math.floor(sec % 3600 / 60) + ' min' : mmss(sec); }
+function heldChart() {
+  const ss = S.sessions.filter(s => !s.old && s.held != null).slice(-30); if (ss.length < 2) return '';
+  const W = 340, H = 110, pl = 30, pb = 16, pt = 6, mx = Math.max(TMAX, Math.max.apply(null, ss.map(s => s.held)));
+  const bw = (W - pl - 4) / ss.length, Y = v => pt + (H - pt - pb) * (1 - v / mx);
+  let g = '<svg viewBox="0 0 ' + W + ' ' + H + '" width="100%" style="display:block">';
+  [60, 120].forEach(v => { g += '<line x1="' + pl + '" x2="' + W + '" y1="' + Y(v) + '" y2="' + Y(v) + '" stroke="#28403a" stroke-width="1"/><text x="' + (pl - 4) + '" y="' + (Y(v) + 3.5) + '" fill="#8fb0a6" font-size="10" text-anchor="end">' + mmss(v) + '</text>'; });
+  ss.forEach((s, i) => { const y = Y(s.held); g += '<rect x="' + (pl + i * bw + 1).toFixed(1) + '" y="' + y.toFixed(1) + '" width="' + Math.max(2, bw - 2).toFixed(1) + '" height="' + (H - pb - y).toFixed(1) + '" rx="2" fill="' + (s.held >= s.sec ? '#10b981' : '#fbbf24') + '"/>'; });
+  g += '<text x="' + pl + '" y="' + (H - 3) + '" fill="#8fb0a6" font-size="10">' + fmtD(ss[0].date) + '</text><text x="' + W + '" y="' + (H - 3) + '" fill="#8fb0a6" font-size="10" text-anchor="end">' + fmtD(ss[ss.length - 1].date) + '</text></svg>';
+  return '<div class="card"><h3>Čas v planku (posledních ' + ss.length + ')</h3>' + g + '<div class="tiny muted" style="margin-top:4px;">🟩 celý plán · 🟨 ukončeno dřív</div></div>';
+}
+/* 30denní výzva: každý den jeden plank */
+function chal() {
+  const c = S.challenge; if (!c || !c.start) return null;
+  const t = dateStr(), set = new Set(S.sessions.filter(s => !s.old).map(s => s.date)), cells = [];
+  for (let i = 0; i < 30; i++) { const d = addDays(c.start, i); cells.push({ d, done: set.has(d), fut: d > t, today: d === t }); }
+  const gone = daysBetween(c.start, t);
+  return { cells, day: clamp(gone + 1, 1, 30), done: cells.filter(x => x.done).length, over: gone >= 30 };
+}
+function startChal(ask) { if (ask && !confirm('Začít 30denní výzvu znovu od dneška?')) return; S.challenge = { start: dateStr() }; save(); renderAll(); toast('🗓 30denní výzva začíná dnes'); }
+function chalCard(full) {
+  const c = chal();
+  if (!c) return '<div class="card soft"><div class="row between"><span>🗓 30 dní, každý den jeden plank</span><button class="btn sm" onclick="startChal()">Začít výzvu</button></div></div>';
+  const head = c.over ? '🏆 Výzva dokončena: ' + c.done + ' z 30 dní' : '🗓 30denní výzva · den ' + c.day + ' / 30';
+  if (!full) return '<div class="card soft"><div class="row between"><span>' + head + '</span><span class="muted small">' + (c.over ? '<button class="btn sm" onclick="startChal(true)">Nová</button>' : 'splněno ' + c.done) + '</span></div></div>';
+  return '<div class="card"><h3>' + head + '</h3><div class="cal" style="grid-template-columns:repeat(10,1fr);">' +
+    c.cells.map((x, i) => '<div class="' + (x.done ? 'done ' : '') + (x.today ? 'today ' : '') + (x.fut ? 'fut' : '') + '">' + (i + 1) + '</div>').join('') + '</div>' +
+    '<div class="note" style="margin-top:10px;">Splněno ' + c.done + ' ' + plural(c.done, 'den', 'dny', 'dní') + '. Nejlíp ráno, než si dáš první kafe. Když den vypadne, nic se neděje – pokračuj další den.</div>' +
+    '<button class="btn sm" style="margin-top:10px;" onclick="startChal(true)">Začít znovu od dneška</button></div>';
+}
+/* co od planku čekat – podle počtu odcvičených dní (poctivě, bez zázraků) */
+const STAGES = [
+  [0, 'Den 1', 'Zázrak nečekej. Svaly se za den nezmění – nervový systém jen dostal nový úkol.'],
+  [2, 'První týden', 'Plank začne být snazší dřív, než zesílíš: mozek přestává plýtvat silou, zapojuje víc vláken a líp je slaďuje. Třes přijde každý den o chlup později.'],
+  [7, 'Týdny 2–4', 'Roste vytrvalost celého trupu – ve studiích nejvíc na bocích, pak vpředu, nejméně u zad. Proto se tu střídají zaměření. Nejvíc získá ten, kdo začínal slabší.'],
+  [30, 'Po měsíci', 'Pevnější střed, stabilnější bedra, vzpřímenější držení těla. Jakmile dáš čisté 2 minuty, čas už nepřidávej – těžší se plank dělá pákou (zvednutá noha, lokty vpředu), ne délkou.']
+];
+function stagesCard() {
+  const n = new Set(S.sessions.filter(s => !s.old).map(s => s.date)).size;
+  let cur = 0; STAGES.forEach((st, i) => { if (n >= st[0]) cur = i; });
+  return '<div class="card"><h3>🧭 Co od toho čekat</h3>' + STAGES.map((st, i) => '<div style="padding:6px 0;' + (i === cur ? '' : 'opacity:.5;') + '"><b>' + (i === cur ? '▶ ' : '') + st[1] + '</b><div class="small" style="margin-top:2px;">' + st[2] + '</div></div>').join('') +
+    '<div class="blk small"><b>Co plank neumí:</b> nespálí skoro nic (2–5 kcal za minutu – váhu dělá jídlo a chůze), není zárukou proti bolesti zad a na krevní tlak jsou důkazy hlavně pro delší výdrže typu dřep u zdi.</div>' +
+    '<div class="blk small"><b>Skrytý bonus:</b> minuta napětí s klidným dechem (nádech na 4, výdech na 6) tělo zklidňuje a trénuje i hlavu – vydržet nepohodlí a neuhnout.</div>' +
+    '<div class="tiny muted" style="margin-top:8px;">Podle videa Síla věku – Plank 1 minutu denně.</div></div>';
+}
 function renderPokrok() {
-  const totalMin = S.sessions.reduce((a, s) => a + (s.min || 0), 0);
-  let h = '<div class="grid2"><div class="stat"><span>Úroveň</span><b>' + lvlTxt(S.level) + '</b></div><div class="stat"><span>Délka tréninku teď</span><b>≈ ' + buildPlan(S.dayIdx).est + ' min</b></div>' +
-    '<div class="stat"><span>Tréninků</span><b>' + S.sessions.length + '</b></div><div class="stat"><span>Odcvičeno</span><b>' + Math.floor(totalMin / 60) + ' h ' + (totalMin % 60) + ' min</b></div></div>';
+  const nw = S.sessions.filter(s => !s.old), totalHeld = nw.reduce((a, s) => a + (s.held || 0), 0), best = bestTest();
+  let h = '<div class="grid2"><div class="stat"><span>Úroveň</span><b>' + lvlTxt(S.level) + '</b></div><div class="stat"><span>Délka planku teď</span><b>' + mmss(levelSec(S.level)) + '</b></div>' +
+    '<div class="stat"><span>V planku celkem</span><b>' + hms(totalHeld) + '</b></div><div class="stat"><span>Nejdelší plank v kuse</span><b>' + (best ? mmss(best) : '–') + '</b></div></div>';
+  h += chalCard(true);
+  h += heldChart();
+  h += stagesCard();
   // kalendář posledních 5 týdnů
   const set = new Set(S.sessions.map(s => s.date)), t = dateStr(), dow = (new Date().getDay() + 6) % 7, startC = addDays(t, -dow - 28);
   h += '<div class="card"><h3>Posledních 5 týdnů</h3><div class="cal">' + ['Po', 'Út', 'St', 'Čt', 'Pá', 'So', 'Ne'].map(d => '<div style="background:none">' + d + '</div>').join('');
   for (let i = 0; i < 35; i++) { const d = addDays(startC, i); h += '<div class="' + (set.has(d) ? 'done ' : '') + (d === t ? 'today ' : '') + (d > t ? 'fut' : '') + '">' + parseD(d).getDate() + '</div>'; }
   h += '</div></div>';
   // co se odemkne
-  const upcoming = window.CVIKY.list.filter(e => (e.unlock || 0) > S.level && allowed(e)).sort((a, b) => a.unlock - b.unlock).slice(0, 4);
+  const upcoming = window.CVIKY.list.filter(e => !unlocked(e) && allowed(e)).sort((a, b) => a.unlock - b.unlock).slice(0, 4);
   if (upcoming.length) h += '<div class="card"><h3>🔒 Brzy se odemkne</h3>' + upcoming.map(e => '<div class="exl"><span>' + esc(e.name) + '</span><span class="d">úroveň ' + lvlTxt(e.unlock) + '</span></div>').join('') + '</div>';
   // AI trenér
   const hasKey = !!(clKey() || oaiKey());
   h += '<div class="card"><h3>🤖 AI trenér</h3>';
-  if (!hasKey) h += '<div class="small muted">Volitelné: vlož Claude API klíč (nebo OpenAI) v Nastavení a trenér ti zhodnotí pokrok, hubnutí a odpoví na otázky (např. „bolí mě koleno, co vynechat?“). Stojí zlomky haléře za dotaz.</div>';
+  if (!hasKey) h += '<div class="small muted">Volitelné: vlož Claude API klíč (nebo OpenAI) v Nastavení a trenér ti zhodnotí pokrok, hubnutí a odpoví na otázky (např. „při bočním planku mě bolí rameno, co s tím?“). Stojí zlomky haléře za dotaz.</div>';
   else {
     h += '<button class="btn" onclick="aiReview()">📋 Zhodnoť můj pokrok</button>' +
-      '<label class="f">Zeptej se trenéra</label><textarea id="aiQ" placeholder="Např. Po bulharských dřepech mě pobolívá koleno, co s tím?"></textarea><button class="btn" style="margin-top:8px;" onclick="aiAsk()">Zeptat se</button>';
+      '<label class="f">Zeptej se trenéra</label><textarea id="aiQ" placeholder="Např. Při planku mě táhne v bedrech, co dělám špatně?"></textarea><button class="btn" style="margin-top:8px;" onclick="aiAsk()">Zeptat se</button>';
     h += '<div id="aiOut">' + (S.ai.last ? '<div class="ai">' + esc(S.ai.last) + '</div><div class="tiny muted" style="margin-top:4px;">' + fmtD(S.ai.lastDate || dateStr(), true) + '</div>' : '') + '</div>';
   }
   h += '</div>';
-  // osobní úpravy cviků
-  const offs = Object.keys(S.exOff);
-  if (offs.length) h += '<div class="card"><h3>Osobní úpravy cviků</h3>' + offs.map(k => { const e = famList(k)[0]; return '<div class="exl"><span>' + esc(e ? (e.fam ? famList(k).map(x => x.name).join(' / ') : e.name) : k) + '</span><span class="d">' + (S.exOff[k] > 0 ? '+' : '') + num(S.exOff[k]) + ' <button class="btn sm ghost" onclick="resetOff(\'' + k + '\')">✕</button></span></div>'; }).join('') + '</div>';
+  // vynechané varianty
+  const sk = Object.keys(S.skip).filter(k => EX[k]);
+  if (sk.length) h += '<div class="card"><h3>🚫 Nezařazované varianty</h3>' + sk.map(k => '<div class="exl"><span>' + esc(EX[k].name) + '</span><span class="d"><button class="btn sm ghost" onclick="setSkip(\'' + k + '\',false)">↩ vrátit</button></span></div>').join('') + '</div>';
   // historie
-  h += '<div class="card"><h3>Historie</h3>' + (S.sessions.length ? S.sessions.slice().reverse().slice(0, 50).map((s, ri) => {
-    const i = S.sessions.length - 1 - ri, d = DNY.find(x => x.id === s.day) || DNY[0];
-    return '<div class="hist"><span>' + fmtD(s.date) + ' ' + d.emoji + ' <span class="muted small">' + esc(d.name) + ' · ' + s.min + ' min</span></span><span>' + (FB[s.fb] ? FB[s.fb].e : '') + ' <span class="muted small">' + lvlTxt(s.l0) + '→' + lvlTxt(s.l1) + '</span> <button class="btn sm ghost" onclick="delSession(' + i + ')">✕</button></span></div>';
-  }).join('') : '<div class="small muted">Zatím nic – první trénink tě čeká na záložce Dnes 💪</div>') + '</div>';
+  h += '<div class="card"><h3>Historie</h3>' + (S.sessions.length ? S.sessions.slice().reverse().slice(0, 60).map((s, ri) => {
+    const i = S.sessions.length - 1 - ri, d = s.old ? null : dayById(s.day);
+    return '<div class="hist"><span>' + fmtD(s.date) + ' ' + (d ? d.emoji : '🏋️') + ' <span class="muted small">' + esc(s.test ? 'Test výdrže' : d ? d.name : 'Původní trénink') + ' · ' + (s.old || s.held == null ? (s.min || 0) + ' min' : mmss(s.held)) + '</span></span><span>' + (FB[s.fb] ? FB[s.fb].e : '') +
+      (s.old ? '' : ' <span class="muted small">' + lvlTxt(s.l0) + '→' + lvlTxt(s.l1) + '</span>') + ' <button class="btn sm ghost" onclick="delSession(' + i + ')">✕</button></span></div>';
+  }).join('') : '<div class="small muted">Zatím nic – první plank tě čeká na záložce Dnes 💪</div>') + '</div>';
   $('#v-pokrok').innerHTML = h;
 }
-function resetOff(k) { delete S.exOff[k]; save(); renderPokrok(); }
 function delSession(i) {
-  const s = S.sessions[i]; if (!s || !confirm('Smazat trénink z ' + fmtD(s.date, true) + '? (úroveň se vrátí o jeho změnu)')) return;
-  S.level = clamp(S.level - ((s.l1 || 0) - (s.l0 || 0)), LMIN, LMAX); S.sessions.splice(i, 1); save(); renderAll();
+  const s = S.sessions[i]; if (!s || !confirm('Smazat záznam z ' + fmtD(s.date, true) + '?' + (s.old ? '' : ' (úroveň se vrátí o jeho změnu)'))) return;
+  if (!s.old) S.level = clamp(S.level - ((s.l1 || 0) - (s.l0 || 0)), LMIN, LMAX);
+  S.sessions.splice(i, 1); save(); renderAll();
 }
 
-/* ============================== Cviky ============================== */
-const CATS = [['warm', '🔥 Rozcvička'], ['legs', '🦵 Nohy & síla'], ['power', '⚡ Výbušnost'], ['core', '🧱 Zpevnění'], ['mob', '🧘 Protažení & kyčle']];
+/* ============================== Varianty ============================== */
 function renderCviky() {
-  let h = '<div class="note" style="margin-top:6px;">Klepni na cvik pro animaci a techniku. Dávky jsou spočítané pro tvou aktuální úroveň.</div>';
-  CATS.forEach(([c, t]) => {
-    const list = window.CVIKY.list.filter(e => e.cat === c);
+  let h = '<div class="note" style="margin-top:6px;">Klepni na variantu pro animaci a techniku. Těžší varianty se odemykají s úrovní; každý den se míchají jinak, aby dostal zabrat celý střed těla – předek, boky i záda.</div>';
+  h += '<div class="card soft small"><b>Týdenní kolečko zaměření</b>' + DNY.map((d, i) => '<div style="padding:5px 0;">' + d.emoji + ' ' + esc(d.name) + (i === S.dayIdx ? '<span class="tag new">na řadě</span>' : '') + '<div class="muted tiny">' + esc(d.focus) + '</div></div>').join('') + '</div>';
+  window.CVIKY.skupiny.forEach(([c, t]) => {
+    const list = window.CVIKY.list.filter(e => e.grp === c);
     h += '<h2>' + t + '</h2><div class="card">' + list.map(e => {
-      const locked = (e.unlock || 0) > S.level + (S.exOff[offKey(e)] || 0), blocked = !allowed(e);
-      return '<div class="exc" id="exc-' + e.id + '"><button class="hd" onclick="toggleExc(\'' + e.id + '\')"><span>' + esc(e.name) + (e.sh ? '<span class="tag sh">rameno</span>' : '') + '</span><span class="d small muted">' +
-        (blocked ? '🚫 vypnuto' : locked ? '🔒 úr. ' + lvlTxt(e.unlock) : doseTxt(e, dose(e), true)) + '</span></button><div class="det"></div></div>';
+      const locked = !unlocked(e), blocked = !allowed(e), skipped = !!S.skip[e.id];
+      return '<div class="exc" id="exc-' + e.id + '"><button class="hd" onclick="toggleExc(\'' + e.id + '\')"><span>' + esc(e.name) + exTags(e) + '</span><span class="d small muted" style="white-space:nowrap;">' +
+        (skipped ? '🚫 nezařazuji' : blocked ? '🚫 rameno' : locked ? '🔒 úr. ' + lvlTxt(e.unlock) : e.sides ? '✔ na obě strany' : '✔') + '</span></button><div class="det"></div></div>';
     }).join('') + '</div>';
   });
   $('#v-cviky').innerHTML = h;
 }
 function toggleExc(id) {
-  const el = document.getElementById('exc-' + id), e = EX[id], det = el.querySelector('.det');
+  const el = document.getElementById('exc-' + id), e = EX[id], det = el.querySelector('.det'), a = [].concat(e.alt || []).map(x => EX[x]).filter(Boolean)[0];
   if (el.classList.toggle('open')) {
     det.innerHTML = '<canvas class="fitanim" data-anim="' + id + '"></canvas><div class="phase small" style="text-align:center;color:var(--orange);font-weight:700;min-height:18px;margin-top:4px;"></div>' +
-      '<ul class="cues">' + e.cues.map(c => '<li>' + esc(c) + '</li>').join('') + '</ul><div class="why">⚽ ' + esc(e.why) + '</div>' +
-      (e.sh ? '<div class="note warn" style="margin-top:6px;">🦾 Opora o předloktí/ruce – mírná zátěž ramene.' + (e.alt ? ' Náhrada: ' + esc(EX[e.alt].name) + '.' : '') + '</div>' : '');
+      '<ul class="cues">' + e.cues.map(c => '<li>' + esc(c) + '</li>').join('') + '</ul><div class="why">💡 ' + esc(e.why) + '</div>' +
+      (e.sh ? '<div class="note warn" style="margin-top:6px;">🦾 Opora o předloktí/ruce – mírná zátěž ramene.' + (a ? ' Náhrada: ' + esc(a.name) + '.' : '') + '</div>' : '') +
+      '<button class="btn sm" style="margin-top:10px;" onclick="setSkip(\'' + id + '\',' + !S.skip[id] + ')">' + (S.skip[id] ? '↩ Zase zařazovat' : '🚫 Nezařazovat') + '</button>';
     const cv = det.querySelector('canvas'); cv._label = det.querySelector('.phase');
   } else det.innerHTML = '';
 }
 
 /* ============================== Nastavení ============================== */
 function renderNast() {
-  const st = S.settings;
-  let h = '<div class="card"><h3>Trénink</h3>' +
-    '<label class="f">Maximální délka tréninku: <b id="mmV">' + st.maxMin + ' min</b></label><input type="range" min="15" max="30" step="5" value="' + st.maxMin + '" oninput="$(\'#mmV\').textContent=this.value+\' min\'" onchange="setS(\'maxMin\',+this.value)">' +
-    '<div class="note">Délka roste s úrovní automaticky: začínáš na ~15 min, kolem úrovně 7 je to ~20 min a dál až k tomuto maximu.</div>' +
-    '<label class="f">Šetření ramene</label><div class="chips"><button class="chip' + (st.shoulder === 'mirne' ? ' on' : '') + '" onclick="setS(\'shoulder\',\'mirne\')">Mírné (plank na předloktích OK)</button><button class="chip' + (st.shoulder === 'prisne' ? ' on' : '') + '" onclick="setS(\'shoulder\',\'prisne\')">Přísné (žádná opora o ruce)</button></div>' +
-    '<div class="note">Žádné kliky, shyby, tlaky nad hlavu ani zátěž na natažené paže – v aplikaci vůbec nejsou.</div>' +
+  const st = S.settings, chipS = (k, v, t) => '<button class="chip' + (st[k] === v ? ' on' : '') + '" onclick="setS(\'' + k + '\',' + (typeof v === 'string' ? '\'' + v + '\'' : v) + ')">' + t + '</button>';
+  let h = '<div class="card"><h3>Plank</h3>' +
+    '<label class="f">Strop délky (kam až aplikace čas přidává)</label><div class="chips">' + chipS('maxSec', 60, '1:00') + chipS('maxSec', 90, '1:30') + chipS('maxSec', 120, '2:00') + '</div>' +
+    '<div class="note" style="margin-top:6px;">Začínáš na 1:00. Těžší varianty se odemykají rychleji, než roste čas (asi +4 s za úroveň) – obtížnost má dělat páka, ne délka. Dnes teď: <b>' + mmss(levelSec(S.level)) + '</b>.</div>' +
+    '<label class="f">Čas na přechod mezi variantami</label><div class="chips">' + chipS('prep', 3, '3 s') + chipS('prep', 5, '5 s') + chipS('prep', 8, '8 s') + '</div>' +
+    '<label class="f">Dechové tempo při výdrži (nádech 4 s, výdech 6 s)</label><div class="chips">' + chipS('breath', 'off', 'Vypnuto') + chipS('breath', 'vis', 'Na displeji') + chipS('breath', 'zvuk', 'Displej + tichý tón') + '</div>' +
+    '<div class="note" style="margin-top:6px;">Nejčastější chyba je zadržený dech. Pomalý výdech tělo zklidňuje a oddaluje únavu.</div>' +
+    '<label class="f">Šetření ramene</label><div class="chips">' + chipS('shoulder', 'mirne', 'Mírné (plank na předloktích OK)') + chipS('shoulder', 'prisne', 'Přísné (žádná opora o ruce)') + '</div>' +
+    '<div class="note" style="margin-top:6px;">Planky na natažených pažích, přechody do kliku ani výdrže s paží nad hlavou v aplikaci vůbec nejsou. V přísném režimu se planky nahradí cviky vleže (lodička, mrtvý brouk, most, superman, unožování).</div>' +
     '<div class="row between" style="margin-top:12px;"><span>🔊 Zvuky a odpočítávání</span><button class="chip' + (st.sound ? ' on' : '') + '" onclick="setS(\'sound\',' + !st.sound + ')">' + (st.sound ? 'Zapnuto' : 'Vypnuto') + '</button></div>' +
     '<div class="row between" style="margin-top:8px;"><span>🗣 Hlasové pokyny (česky)</span><button class="chip' + (st.voice ? ' on' : '') + '" onclick="setS(\'voice\',' + !st.voice + ')">' + (st.voice ? 'Zapnuto' : 'Vypnuto') + '</button></div>' +
     '<div class="row between" style="margin-top:12px;"><span>Úroveň: <b>' + lvlTxt(S.level) + '</b></span><span><button class="btn sm" onclick="nudgeLevel(-1)">−1</button> <button class="btn sm" onclick="nudgeLevel(1)">+1</button></span></div></div>';
@@ -582,7 +674,7 @@ function renderNast() {
     '<div class="row between"><span>„Napij se!“ každých 45 min, když je aplikace otevřená</span><button class="chip' + (st.drinkNag ? ' on' : '') + '" onclick="setS(\'drinkNag\',' + !st.drinkNag + ')">' + (st.drinkNag ? 'Zapnuto' : 'Vypnuto') + '</button></div>' +
     '<div class="note" style="margin-top:10px;">Aby ti telefon připomínal každý den i se zavřenou aplikací, stáhni si připomínky do kalendáře (soubor .ics – otevři ho v telefonu a potvrď přidání do kalendáře).</div>' +
     '<label class="f">Časy připomínek pití a jídelních zákazů</label><div class="grid3">' + st.remindTimes.map((t, i) => '<input type="time" value="' + t + '" onchange="setRemind(' + i + ',this.value)">').join('') + '</div>' +
-    '<label class="f">Připomínka tréninku</label><input type="time" value="' + st.trainTime + '" onchange="setS(\'trainTime\',this.value,true)">' +
+    '<label class="f">Připomínka planku</label><input type="time" value="' + st.trainTime + '" onchange="setS(\'trainTime\',this.value,true)">' +
     '<button class="btn" style="margin-top:12px;width:100%;" onclick="downloadIcs()">📅 Stáhnout denní připomínky do kalendáře</button></div>';
   const keyBox = (kind, title, has, ph) => '<div style="margin-top:12px;"><b>' + title + '</b>' +
     (has ? '<div class="small" style="margin-top:6px;">✅ Klíč je uložený</div><div class="small muted" id="' + kind + 'Status"></div>' +
@@ -607,7 +699,7 @@ function downloadIcs() {
       'BEGIN:VALARM', 'ACTION:DISPLAY', 'DESCRIPTION:' + sum, 'TRIGGER:PT0M', 'END:VALARM', 'END:VEVENT'].join('\r\n'); };
   const evs = S.settings.remindTimes.filter(Boolean).map((t, i) => ev(t, ['💧 Napij se! Celá sklenice vody', '💧 Napij se! Žádné brambůrky ani sladkosti', '💧 Napij se! Večer bez piva a slazeného pití'][i % 3],
     'Hodně pij. Dnes žádné brambůrky\\, sladkosti\\, smažené\\, slazené pití ani pivo.', i));
-  if (S.settings.trainTime) evs.push(ev(S.settings.trainTime, '🏃 Dnešní cvičení (15–20 min)', 'Otevři aplikaci Martin – Cvičení a dej si dnešní trénink.', 9));
+  if (S.settings.trainTime) evs.push(ev(S.settings.trainTime, '🧱 Dnešní plank (1–2 min)', 'Otevři aplikaci Martin – Cvičení a dej si dnešní plank.', 9));
   const ics = ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Martin cviceni//CZ', 'CALSCALE:GREGORIAN'].concat(evs, ['END:VCALENDAR']).join('\r\n');
   dl(new Blob([ics], { type: 'text/calendar' }), 'pripominky-martin.ics');
   toast('📅 Otevři stažený soubor a přidej do kalendáře');
@@ -620,7 +712,7 @@ function importData(inp) {
   r.onload = () => { try { const s = JSON.parse(r.result); if (!s || !Array.isArray(s.sessions)) throw 0; if (!confirm('Přepsat současná data zálohou?')) return; localStorage.setItem(STORE_KEY, JSON.stringify(s)); S = load(); renderAll(); toast('Obnoveno ✅'); } catch (e) { toast('⚠️ To není platná záloha'); } };
   r.readAsText(f);
 }
-function resetAll() { if (!confirm('Opravdu smazat všechna data (tréninky, váhu, cíl)?')) return; if (!confirm('Fakt? Nejde to vrátit.')) return; S = DEF(); save(); renderAll(); }
+function resetAll() { if (!confirm('Opravdu smazat všechna data (planky, váhu, cíl)?')) return; if (!confirm('Fakt? Nejde to vrátit.')) return; S = DEF(); save(); renderAll(); }
 
 /* ======================= AI: Claude (hlavní) + OpenAI (záloha) ======================= */
 const KEY_STORES = { cl: CL_KEY_STORE, oai: OAI_KEY_STORE }, KEY_NAMES = { cl: 'Claude', oai: 'OpenAI' };
@@ -707,20 +799,23 @@ async function testKey(kind) {
   } catch (e) { if (st) st.textContent = '⚠️ ' + oaiErr(e); }
 }
 function aiContext() {
-  const g = S.goal, gs = goalStats();
+  const g = S.goal, gs = goalStats(), p = buildPlan(S.dayIdx);
   return {
-    dnes: dateStr(), uroven: +lvlTxt(S.level).replace(',', '.'), setreni_ramene: S.settings.shoulder,
+    dnes: dateStr(), uroven: +lvlTxt(S.level).replace(',', '.'), delka_planku_s: levelSec(S.level), setreni_ramene: S.settings.shoulder,
     cil: { start_kg: g.start, start_datum: g.startDate, cil_kg: g.target, cil_datum: g.targetDate, plan_kg_den: g.perDay, vyska_cm: g.height },
     vaha_stav: gs ? { aktualne: gs.cur, zhubnuto: +gs.lost.toFixed(1), zbyva: +gs.left.toFixed(1), trend_kg_tyden: gs.trend != null ? +(gs.trend * 7).toFixed(2) : null } : null,
     vahy_posledni: sortedW().slice(-20),
-    treninky_posledni: S.sessions.slice(-20).map(s => ({ datum: s.date, typ: (DNY.find(d => d.id === s.day) || {}).name, minut: s.min, hodnoceni: FB[s.fb] ? FB[s.fb].t : null, hotovo_cviku: s.done + '/' + s.total })),
-    dnesni_plan: (() => { const p = buildPlan(S.dayIdx); return p.main.map(it => EX[it.id].name + ' ' + doseTxt(EX[it.id], it.d, true)); })(),
-    osobni_upravy: S.exOff
+    nejdelsi_plank_v_kuse_s: bestTest() || null,
+    planky_posledni: S.sessions.filter(s => !s.old).slice(-20).map(s => ({ datum: s.date, zamereni: (dayById(s.day) || {}).name, test_maxima: !!s.test, plan_s: s.sec, vydrzel_s: s.held, hodnoceni: FB[s.fb] ? FB[s.fb].t : null, varianty: (s.items || []).map(id => EX[id] ? EX[id].name : id) })),
+    dnesni_plan: { zamereni: p.day.name, casti: p.segs.map(s => EX[s.id].name + ' ' + (s.n === 2 ? '2× ' : '') + s.d + ' s') },
+    nezarazovane_varianty: Object.keys(S.skip).map(id => EX[id] ? EX[id].name : id)
   };
 }
-const AI_SYS = 'Jsi kondiční trenér amatérského fotbalisty Martina. Cvičí doma 15–30 min denně jen s vlastní vahou (židle, stupínek 20 cm, podložka), musí šetřit rameno (žádné kliky, shyby, tlaky nad hlavu, opory o natažené paže). ' +
-  'Cíle: zhubnout, větší hybnost a rozsah kyčlí, lepší zpevnění těla pro kontrolu míče, silnější střela. Aplikace sama řídí progresi podle jeho hodnocení po každém tréninku – neměň plán, jen raď. ' +
-  'Jídlo neřeší; smíš jen připomenout: hodně pít vodu, vyhnout se brambůrkům, sladkostem, smaženému, slazenému pití a pivu. Při bolesti doporuč vynechat cvik a případně fyzioterapeuta. ' +
+const AI_SYS = 'Jsi kondiční trenér amatérského fotbalisty Martina. Každý den doma dělá 1–2 minuty planku rozdělené do několika variant hned po sobě; zaměření se střídá v týdenním kolečku (celý střed, zadní řetězec, boky a šikmé břicho, antirotace, třísla, dynamické varianty, jeden dlouhý plank). ' +
+  'Musí šetřit rameno: jen opora o předloktí, žádné planky na natažených pažích, kliky, shyby ani tlaky nad hlavu. ' +
+  'Cíle: pevný střed těla a zdravá záda, zhubnout, lepší stabilita a kontrola těla pro fotbal. Aplikace sama řídí délku a výběr variant podle jeho hodnocení po každém planku – neměň plán, jen raď (technika, dýchání, co dělat při bolesti, co přidat mimo aplikaci). ' +
+  'Zásady, které aplikace učí: pohled na podlahu, jemně vtažené břicho, stisk hýždí a stehen k sobě, dech nádech 4 / výdech 6, čistá forma má přednost před časem (klidně na kolena), těžší se plank dělá pákou a ne délkou; jednou za kolečko je test maximální výdrže (strop 2:00). Plank není nástroj na hubnutí ani záruka proti bolesti zad – neslibuj zázraky. ' +
+  'Jídlo neřeší; smíš jen připomenout: hodně pít vodu, vyhnout se brambůrkům, sladkostem, smaženému, slazenému pití a pivu. Při bolesti doporuč vynechat variantu a případně fyzioterapeuta. ' +
   'Odpovídej česky, tykej, stručně a konkrétně (max. 170 slov), bez nadpisů a markdownu, odrážky jako „• “.';
 async function aiCall(user) {
   const out = $('#aiOut'); if (out) out.innerHTML = '<div class="ai">⏳ Trenér přemýšlí…</div>';
@@ -732,7 +827,7 @@ async function aiCall(user) {
     S.ai.last = txt; S.ai.lastDate = dateStr(); save(); renderPokrok();
   } catch (e) { if (out) out.innerHTML = '<div class="ai">⚠️ ' + esc(oaiErr(e)) + '</div>'; }
 }
-function aiReview() { aiCall('Zhodnoť můj dosavadní pokrok v tréninku a hubnutí. Napiš: co jde dobře, na co si dát pozor a 2–3 konkrétní tipy na příští týden (cvičení doma + fotbal). Data:\n' + JSON.stringify(aiContext())); }
+function aiReview() { aiCall('Zhodnoť můj dosavadní pokrok v denním planku a hubnutí. Napiš: co jde dobře, na co si dát pozor a 2–3 konkrétní tipy na příští týden (plank + fotbal). Data:\n' + JSON.stringify(aiContext())); }
 function aiAsk() { const q = ($('#aiQ').value || '').trim(); if (!q) { toast('Napiš otázku 🙂'); return; } aiCall('Otázka: ' + q + '\n\nKontext (moje data):\n' + JSON.stringify(aiContext())); }
 
 /* ============================== navigace, start ============================== */
@@ -749,7 +844,7 @@ function setupNag() {
   clearInterval(nagH);
   if (S.settings.drinkNag) nagH = setInterval(() => { if (document.visibilityState === 'visible' && !(R && !R.finished)) { toast(DRINK[Math.floor(Math.random() * DRINK.length)], 5000); vib(60); } }, 45 * 60 * 1000);
 }
-/* dlouhá pauza: po víc než týdnu bez tréninku mírně uber (jednou za pauzu) */
+/* dlouhá pauza: po víc než týdnu bez planku mírně uber (jednou za pauzu) */
 function checkBreak() {
   const ls = lastSession(); if (!ls) return;
   const gap = daysBetween(ls.date, dateStr());

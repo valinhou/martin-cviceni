@@ -2,6 +2,8 @@
    anim-trup.js – cviky na střed těla (core) a hýždě, vlastní váha
    Klíče: most, most-pochod, most-1noha, most-zidle-1noha, kopenhagen, unozovani,
           dead-bug, bird-dog, plank, bocni-plank, hollow, rus-twist, superman
+   Varianty planku: plank-kolena, plank-rkc, plank-dlouhy, plank-noha, plank-koleno, plank-pila,
+          bocni-plank-kolena, bocni-plank-poklesy, bocni-plank-noha, most-vydrz, most-1noha-vydrz, superman-vydrz
    Závisí na jádru anim-jadro.js (window.FitAnim). Všechny délky se berou z FitAnim.BODY.
    Opěrné body (chodidla, lokty, kolena) jsou v poloze pevné; končetiny se řeší přes ik2 / FK s pevnými
    délkami a kloubové řetězce přes průsečíky kružnic (délky segmentů se nikdy neroztahují).
@@ -357,13 +359,13 @@
      PLANK na předloktích – výdrž (pohled zboku, hlava vpravo)
      t = 0: leh na břiše opřený o předloktí, t = 1: tělo v jedné linii na špičkách a předloktích
      =================================================================== */
-  function plankGeo() {
+  function plankGeo(ext, knee) {                           // ext = o kolik jsou lokty před rameny, knee = opora o kolena
     var b = FA.BODY, top = matTop(), g = { top: top, zoom: 1.4, rp: 62 };
-    g.Ay = top - shoeLow(g.rp); g.Ey = top - 4.5; g.ua = b.upperArm; g.fa = b.forearm;
-    g.Rt = b.torso; g.Rl = b.thigh + b.shin;
+    g.Ay = knee ? top - 7.5 : top - shoeLow(g.rp); g.Ey = top - 4.5; g.ua = b.upperArm; g.fa = b.forearm;
+    g.Rt = b.torso; g.Rl = knee ? b.thigh : b.thigh + b.shin;
     var S0y = g.Ey - g.ua, dy = g.Ay - S0y, d1 = g.Rt + g.Rl - 0.02;
-    g.dx = Math.sqrt(Math.max(1, d1 * d1 - dy * dy)); g.d1 = d1;
-    g.ex = FA.W / 2 + g.dx / 2 - 11; g.A = [g.ex - g.dx, g.Ay]; g.E = [g.ex, g.Ey];
+    g.dx = Math.sqrt(Math.max(1, d1 * d1 - dy * dy)) + (ext || 0); g.d1 = d1;
+    g.ex = FA.W / 2 + g.dx / 2 + (knee ? 12 : -11); g.A = [g.ex - g.dx, g.Ay]; g.E = [g.ex, g.Ey];
     g.k0 = 0;
     /* poloha t = 0: kyčle leží na podložce -> najdi sklon řetězce (lean ramen) */
     var target = top - 12.4, kmin = -Math.PI * 0.45, i, k, prev = 0, pk = 0, hp;
@@ -402,6 +404,148 @@
   });
 
   /* ===================================================================
+     VARIANTY PLANKU (pohled zboku) – sdílí řetězec loket – rameno – kyčel – opora (plankPose)
+     =================================================================== */
+  function alias(key, src, over) {                        // stejná animace pod jiným klíčem (jiné tempo / popisky / svaly)
+    var d = FA.get(src), n = {}, k;
+    for (k in d) if (k !== '_o' && k !== 'key') n[k] = d[k];
+    n.tempo = Object.assign({}, d.tempo, over.tempo); n.phases = Object.assign({}, d.phases, over.phases);
+    for (k in over) if (k !== 'tempo' && k !== 'phases') n[k] = over[k];
+    FA.register(key, n);
+  }
+  function breathK(t, time) { return -t * (1.4 * D2R) * (0.5 + 0.5 * wave(time, 3.8)); }
+  function plankFig(g, kap) {                             // trup, hlava a předloktí
+    var b = FA.BODY, q = plankPose(g, kap), J = { hip: q.hip, shoulder: q.S };
+    J.head = P(q.S, ang(q.hip, q.S) + 6, b.neck + b.headR); J.headRot = 36;
+    var wr = [g.E[0] + 0.99 * g.fa, g.top - 3.8];
+    setArm(J, 'N', copy(g.E), wr); setArm(J, 'F', copy(g.E), copy(wr));
+    return J;
+  }
+  function plankLegs(J, g) {                              // obě nohy natažené na špičkách
+    var b = FA.BODY, m = mid(J.hip, g.A), k = ik(J.hip, g.A, b.thigh, b.shin, [m[0], m[1] + 60]);
+    setLeg(J, 'N', k.mid, copy(g.A), g.rp); setLeg(J, 'F', copy(k.mid), copy(g.A), g.rp);
+  }
+  var PLANK_HL = function (t) { return { core: 0.15 + 0.7 * t, glutes: 0.1 + 0.3 * t, shoulders: 0.1 + 0.25 * t, quads: 0.05 + 0.2 * t, chest: 0.05 + 0.1 * t }; };
+
+  /* ---- aktivní plank (maximální napětí celého těla) ---- */
+  alias('plank-rkc', 'plank', {
+    title: 'Aktivní plank (maximální napětí)',
+    phases: { hold: 'Lokty táhni ke špičkám', pause: 'Zatni hýždě i stehna' },
+    highlight: function (t) { return { core: 0.2 + 0.8 * t, glutes: 0.15 + 0.75 * t, quads: 0.1 + 0.6 * t, lats: 0.1 + 0.55 * t, shoulders: 0.1 + 0.3 * t, chest: 0.05 + 0.2 * t }; }
+  });
+
+  /* ---- plank na kolenou ---- */
+  function plankKneelSolve(t, time) {
+    var b = FA.BODY, g = plankGeo(0, true), J = plankFig(g, lerp(g.k0, 0, t) + breathK(t, time));
+    var K = copy(g.A), r0 = 166, ankY = g.top - shoeLow(r0);
+    var s0 = 180 + Math.asin(clamp((K[1] - ankY) / b.shin, -1, 1)) * R2D, An = P(K, s0, b.shin);
+    setLeg(J, 'N', K, An, r0); setLeg(J, 'F', copy(K), copy(An), r0);
+    return J;
+  }
+  FA.register('plank-kolena', {
+    title: 'Plank na kolenou', view: 'side', facing: 1, zoom: 1.4,
+    tempo: { up: 2.0, hold: 5, down: 2.0, pause: 0.8 },
+    phases: { up: 'Zvedni boky ⬆', hold: 'Drž, dýchej', down: 'Pomalu dolů ⬇', pause: 'Lokty pod rameny' },
+    solve: plankKneelSolve,
+    back: function (c) { var g = plankGeo(0, true), b = FA.BODY; mat(c, g.A[0] - b.shin - 34, g.ex + 50); },
+    highlight: function (t) { return { core: 0.15 + 0.6 * t, glutes: 0.1 + 0.25 * t, shoulders: 0.1 + 0.2 * t, chest: 0.05 + 0.1 * t }; }
+  });
+
+  /* ---- plank s lokty vpředu (dlouhá páka) ---- */
+  var LONG_EXT = 15;
+  FA.register('plank-dlouhy', {
+    title: 'Plank s lokty vpředu (dlouhá páka)', view: 'side', facing: 1, zoom: 1.35,
+    tempo: { up: 2.2, hold: 5, down: 2.2, pause: 0.8 },
+    phases: { up: 'Zvedni se na špičky ⬆', hold: 'Drž, bedra neprohýbej', down: 'Pomalu dolů ⬇', pause: 'Lokty před rameny' },
+    solve: function (t, time) { var g = plankGeo(LONG_EXT), J = plankFig(g, lerp(g.k0, 0, t) + breathK(t, time)); plankLegs(J, g); return J; },
+    back: function (c) { var g = plankGeo(LONG_EXT); mat(c, g.A[0] - 30, g.ex + 50); },
+    highlight: function (t) { return { core: 0.2 + 0.8 * t, lats: 0.1 + 0.5 * t, shoulders: 0.1 + 0.35 * t, glutes: 0.1 + 0.3 * t, quads: 0.05 + 0.25 * t }; }
+  });
+
+  /* ---- plank se zvedáním nohy (střídavě) ---- */
+  FA.register('plank-noha', {
+    title: 'Plank se zvedáním nohy', view: 'side', facing: 1, zoom: 1.4,
+    tempo: { up: 1.2, hold: 1.6, down: 1.2, pause: 0.5 },
+    phases: { up: 'Zvedni nohu ⬆', hold: 'Boky rovně, drž', down: 'Polož ⬇', pause: 'Střídej nohy' },
+    solve: function (t, time, info) {
+      var g = plankGeo(), J = plankFig(g, breathK(1, time)); plankLegs(J, g);
+      var w = side(info) === 0 ? 'N' : 'F', a = ang(J.hip, g.A) + 21 * t, lg = legFK(J.hip, a, a + 2 * t);
+      setLeg(J, w, lg.mid, lg.end, lerp(g.rp, a - 104, t));
+      return J;
+    },
+    back: function (c) { var g = plankGeo(); mat(c, g.A[0] - 30, g.ex + 50); },
+    highlight: function (t) { return { core: 0.75 + 0.2 * t, glutes: 0.35 + 0.6 * t, hamstrings: 0.1 + 0.4 * t, back: 0.1 + 0.3 * t, shoulders: 0.3 }; }
+  });
+
+  /* ---- plank – koleno k lokti (koleno jde stranou vpřed, v bočním pohledu se stehno zkracuje) ---- */
+  FA.register('plank-koleno', {
+    title: 'Plank – koleno k lokti', view: 'side', facing: 1, zoom: 1.4,
+    tempo: { up: 1.1, hold: 0.5, down: 1.1, pause: 0.35 },
+    phases: { up: 'Koleno k lokti ➡', hold: 'Boky nízko', down: 'Zpět ⬅', pause: 'Střídej nohy' },
+    solve: function (t, time, info) {
+      var b = FA.BODY, g = plankGeo(), J = plankFig(g, breathK(1, time)); plankLegs(J, g);
+      var w = side(info) === 0 ? 'N' : 'F', H = J.hip, K0 = J.kneeN, sn = Math.sin(PI * t);
+      var K1 = [g.E[0] - 9, H[1] + 10], K = [lerp(K0[0], K1[0], t), Math.min(lerp(K0[1], K1[1], t) + 6 * sn, g.top - 10)];
+      var A1 = P(K1, 172, b.shin * 0.8), An = [lerp(g.A[0], A1[0], t), lerp(g.A[1], A1[1], t) - 3 * sn];
+      setLeg(J, w, K, An, lerp(g.rp, 152, t));
+      return J;
+    },
+    back: function (c) { var g = plankGeo(); mat(c, g.A[0] - 30, g.ex + 50); },
+    highlight: function (t) { return { core: 0.7 + 0.3 * t, quads: 0.15 + 0.35 * t, shoulders: 0.3 + 0.1 * t, glutes: 0.3, abductors: 0.3 * t }; }
+  });
+
+  /* ---- pila: tělo se v planku houpe vzad a vpřed přes špičky ---- */
+  function sawGeo(t) {
+    var b = FA.BODY, g = plankGeo(), d = Math.atan2(b.ankleH, 20.5) * R2D, r = lerp(73, 38, t);
+    g.A = [g.A[0] - b.foot * (Math.cos((r + d) * D2R) - Math.cos((g.rp + d) * D2R)), g.top - shoeLow(r)];
+    g.rp = r;
+    return g;
+  }
+  FA.register('plank-pila', {
+    title: 'Pila (houpání v planku)', view: 'side', facing: 1, zoom: 1.4,
+    tempo: { up: 1.3, hold: 0.25, down: 1.3, pause: 0.25 },
+    phases: { up: 'Zhoupni se vzad ⬅', hold: 'Břicho pevné', down: 'A vpřed ➡', pause: 'Ramena nad lokty' },
+    solve: function (t) { var g = sawGeo(t), J = plankFig(g, 0); plankLegs(J, g); return J; },
+    back: function (c) { var g = plankGeo(); mat(c, g.A[0] - 38, g.ex + 50); },
+    highlight: function (t) { return { core: 0.6 + 0.4 * t, lats: 0.2 + 0.6 * t, shoulders: 0.3 + 0.3 * t, glutes: 0.3, quads: 0.25, calves: 0.3 * t }; }
+  });
+
+  /* ---- výdrže zadního řetězce (stejná animace, delší výdrž) ---- */
+  alias('most-vydrz', 'most', {
+    title: 'Most – výdrž', tempo: { up: 1.6, hold: 5, down: 1.8, pause: 0.7 },
+    phases: { up: 'Zvedni pánev ⬆', hold: 'Drž, stiskni hýždě', down: 'Pomalu dolů ⬇', pause: 'Paty blízko zadku' }
+  });
+  alias('most-1noha-vydrz', 'most-1noha', {
+    title: 'Most na jedné noze – výdrž', tempo: { up: 1.6, hold: 5, down: 1.9, pause: 0.7 },
+    phases: { up: 'Tlač patou ⬆', hold: 'Drž, boky rovně', down: 'Pomalu dolů ⬇', pause: 'Druhá noha vzhůru' }
+  });
+  /* ---- dřep u zdi: záda sjedou po zdi, stehna skoro vodorovně (pohled zboku, zeď vlevo) ---- */
+  function wallGeo() { var b = FA.BODY, g = { hx: FA.W / 2 - 22, zoom: 1.12 }; g.wx = g.hx - 12.5; g.A = [g.hx + b.thigh - 2, FA.FLOOR - b.ankleH]; return g; }
+  FA.register('drep-zed', {
+    title: 'Dřep u zdi – výdrž', view: 'side', facing: 1, zoom: 1.12,
+    tempo: { up: 1.8, hold: 5, down: 1.6, pause: 0.7 },
+    phases: { up: 'Sjeď zády po zdi ⬇', hold: 'Drž, dýchej', down: 'Zpět nahoru ⬆', pause: 'Záda na zdi' },
+    solve: function (t, time) {
+      var b = FA.BODY, g = wallGeo(), A = g.A, H = [g.hx, lerp(A[1] - 86, A[1] - b.shin + 3, t)];
+      var k = ik(H, A, b.thigh, b.shin, [H[0] + 80, H[1] - 10]), S = [H[0] + 0.5, H[1] - b.torso];
+      var J = { hip: H, shoulder: S, head: P(S, -89, b.neck + b.headR), headRot: 0 };
+      setLeg(J, 'N', k.mid, copy(A), 0); setLeg(J, 'F', [k.mid[0] - 1.5, k.mid[1]], [A[0] - 2.5, A[1]], 0);
+      var arm = armFK(S, 86, -8); setArm(J, 'N', arm.mid, arm.end); setArm(J, 'F', copy(arm.mid), copy(arm.end));
+      return J;
+    },
+    back: function (c) {
+      var g = wallGeo(), y0 = FA.FLOOR - 190;
+      c.fillStyle = '#1b2925'; c.fillRect(g.wx - 16, y0, 16, 190);
+      c.fillStyle = '#2f4a43'; c.fillRect(g.wx - 1.6, y0, 1.6, 190);
+    },
+    highlight: function (t) { return { quads: 0.15 + 0.85 * t, glutes: 0.1 + 0.4 * t, core: 0.15 + 0.2 * t, calves: 0.05 + 0.15 * t }; }
+  });
+  alias('superman-vydrz', 'superman', {
+    title: 'Superman – výdrž', tempo: { up: 1.5, hold: 5, down: 1.7, pause: 0.7 },
+    phases: { up: 'Zvedni hrudník a nohy ⬆', hold: 'Drž, dýchej', down: 'Pomalu dolů ⬇', pause: 'Krk v prodloužení' }
+  });
+
+  /* ===================================================================
      ČELNÍ POHLED – postava leží na boku napříč scénou (hlava vlevo, čelem k divákovi)
      L = spodní (podpůrné) končetiny, R = horní. Řetězec předloktí – rameno – kyčel – opora (chodidlo / koleno
      na židli) se řeší průsečíky kružnic, takže se žádná kost neprotáhne a opory stojí na místě.
@@ -413,6 +557,7 @@
     g.th = b.thigh; g.shn = b.shin; g.L = g.th + g.shn;
     g.Rt = Math.hypot(g.sh, g.T); g.dt = Math.atan2(g.sh, g.T);
     if (mode === 'bocni') { g.Rl = Math.hypot(g.hh, g.L); g.dl = Math.atan2(g.hh, g.L); g.Ay = top - 6.6; g.rest = top - 18.5; }
+    else if (mode === 'bocniK') { g.Rl = Math.hypot(g.hh, g.th); g.dl = Math.atan2(g.hh, g.th); g.Ay = top - 7.5; g.rest = top - 18.5; }
     else {
       g.seatTop = FA.FLOOR - FA.CHAIR_H; g.Rl = Math.hypot(g.hh, g.th); g.dl = -Math.atan2(g.hh, g.th);
       g.Ay = g.seatTop - 7.5; g.rest = top - 17.5;
@@ -420,7 +565,7 @@
     g.k1 = g.dt + g.dl;
     var d1 = Math.sqrt(sq(g.Rt) + sq(g.Rl) + 2 * g.Rt * g.Rl * Math.cos(g.k1)), S0y = top - 4.5 - g.ua, dy = g.Ay - S0y;
     var dx = Math.sqrt(Math.max(1, d1 * d1 - dy * dy));
-    g.ex = FA.W / 2 - dx / 2 + (mode === 'bocni' ? 9 : -15);
+    g.ex = FA.W / 2 - dx / 2 + (mode === 'bocni' ? 9 : mode === 'bocniK' ? 14 : -15);
     g.E = [g.ex, top - 4.5]; g.A = [g.ex + dx, g.Ay];
     /* sklon kloubového řetězce při t = 0: kyčle leží na podložce */
     var EA = Math.hypot(g.A[0] - g.E[0], g.A[1] - g.E[1]);
@@ -445,19 +590,25 @@
     var tgt = vadd(vadd(sc, ut, 0.72 * T), wu, 12), m = mid(sR, tgt);
     return ik(sR, tgt, ua, fa, vadd(m, wu, 60));
   }
-  /* postava z řetězce: q = pose, lowAngle = směr spodní nohy (jen kopenhagen) */
-  function flFigure(g, q, lowAngle, upShin) {
+  /* postava z řetězce: q = pose, lowAngle = směr spodní nohy (jen kopenhagen), upAbd = unožení horní nohy (stupně),
+     kneel = kolena pokrčená (holeně míří dozadu od diváka -> zkrácené) */
+  function flFigure(g, q, lowAngle, upShin, upAbd, kneel) {
     var b = FA.BODY, ut = dirv(q.wt), wu = dirv(q.wt - 90), ul = dirv(q.wl), wl = dirv(q.wl - 90);
     var sc = vadd(q.S, wu, g.sh), sR = vadd(sc, wu, g.sh);
     var hipR = vadd(q.hcn, wl, g.hh), hipL = vadd(q.hcn, wl, -g.hh);
     var J = { shoulder: sc, hip: q.hcn, shoulderL: q.S, shoulderR: sR, hipL: hipL, hipR: hipR };
     J.head = vadd(sc, ut, -(b.neck + b.headR)); J.headRot = q.wt - 90;
     /* horní noha (R) rovně v ose těla */
-    J.kneeR = vadd(hipR, ul, g.th);
-    J.ankleR = upShin == null ? vadd(hipR, ul, g.L) : P(J.kneeR, upShin, g.shn); J.toeR = toeFront(J.ankleR);
+    var ulR = upAbd ? dirv(q.wl - upAbd) : ul;
+    J.kneeR = vadd(hipR, ulR, g.th);
+    J.ankleR = upShin == null ? vadd(hipR, ulR, g.L) : P(J.kneeR, upShin, g.shn); J.toeR = toeFront(J.ankleR);
     if (lowAngle == null) { J.kneeL = vadd(hipL, ul, g.th); J.ankleL = vadd(hipL, ul, g.L); }
     else { J.kneeL = P(hipL, lowAngle, g.th); J.ankleL = P(J.kneeL, lowAngle, g.shn); }
     J.toeL = toeFront(J.ankleL);
+    if (kneel) {
+      J.ankleL = [J.kneeL[0] + 11, g.top - 6.6]; J.toeL = toeFront(J.ankleL);
+      J.ankleR = [J.kneeR[0] + 12, J.kneeR[1] + 1.5]; J.toeR = toeFront(J.ankleR);
+    }
     /* spodní paže: stojí svisle na loketu, předloktí míří k divákovi (zkrácené) */
     J.elbowL = copy(g.E); J.wristL = [g.E[0] + 3.5, g.E[1] + 1];
     var ar = handOnHip(sR, sc, ut, wu, g.T, g.ua, g.fa);
@@ -478,6 +629,48 @@
     back: function (c) { var g = flGeo('bocni'); mat(c, g.ex - 62, g.A[0] + 34); },
     front: function () { },
     highlight: function (t) { return { core: 0.15 + 0.65 * t, abductors: 0.1 + 0.5 * t, shoulders: 0.1 + 0.3 * t, glutes: 0.1 + 0.3 * t }; }
+  });
+
+  /* ---- boční plank na kolenou ---- */
+  FA.register('bocni-plank-kolena', {
+    title: 'Boční plank na kolenou', view: 'front', zoom: 1.4,
+    tempo: { up: 2.0, hold: 5, down: 2.0, pause: 0.8 },
+    phases: { up: 'Zvedni boky ⬆', hold: 'Drž, dýchej', down: 'Pomalu dolů ⬇', pause: 'Loket pod ramenem' },
+    solve: function (t, time) {
+      var g = flGeo('bocniK'), kap = lerp(g.k0, g.k1, t) + t * (0.6 * D2R) * wave(time, 3.8);
+      return flFigure(g, flPose(g, kap), null, null, 0, true);
+    },
+    back: function (c) { var g = flGeo('bocniK'); mat(c, g.ex - 62, g.A[0] + 44); },
+    front: function () { },
+    highlight: function (t) { return { core: 0.15 + 0.55 * t, abductors: 0.1 + 0.4 * t, shoulders: 0.1 + 0.25 * t, glutes: 0.1 + 0.25 * t }; }
+  });
+
+  /* ---- boční plank s poklesy boků ---- */
+  FA.register('bocni-plank-poklesy', {
+    title: 'Boční plank s poklesy boků', view: 'front', zoom: 1.4,
+    tempo: { up: 1.1, hold: 0.35, down: 1.2, pause: 0.25 },
+    phases: { up: 'Boky nahoru ⬆', hold: 'Zatni bok', down: 'Boky dolů ⬇', pause: 'Těsně nad zem' },
+    solve: function (t) {
+      var g = flGeo('bocni'), kap = lerp(lerp(g.k0, g.k1, 0.3), g.k1 + 5 * D2R, t);
+      return flFigure(g, flPose(g, kap));
+    },
+    back: function (c) { var g = flGeo('bocni'); mat(c, g.ex - 62, g.A[0] + 34); },
+    front: function () { },
+    highlight: function (t) { return { core: 0.4 + 0.6 * t, abductors: 0.3 + 0.5 * t, shoulders: 0.3, glutes: 0.2 + 0.3 * t }; }
+  });
+
+  /* ---- boční plank se zvednutou horní nohou (hvězda) ---- */
+  FA.register('bocni-plank-noha', {
+    title: 'Boční plank se zvednutou nohou', view: 'front', zoom: 1.4,
+    tempo: { up: 2.6, hold: 5, down: 2.4, pause: 0.8 },
+    phases: { up: 'Boky a horní nohu ⬆', hold: 'Drž, dýchej', down: 'Pomalu dolů ⬇', pause: 'Loket pod ramenem' },
+    solve: function (t, time) {
+      var g = flGeo('bocni'), kap = lerp(g.k0, g.k1, sstep(0, 0.65, t)) + t * (0.6 * D2R) * wave(time, 3.8);
+      return flFigure(g, flPose(g, kap), null, null, 30 * sstep(0.45, 1, t));
+    },
+    back: function (c) { var g = flGeo('bocni'); mat(c, g.ex - 62, g.A[0] + 34); },
+    front: function () { },
+    highlight: function (t) { return { core: 0.15 + 0.7 * t, abductors: 0.15 + 0.8 * t, glutes: 0.1 + 0.6 * t, shoulders: 0.1 + 0.3 * t }; }
   });
 
   /* ---- kodaňský plank ---- */
